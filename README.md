@@ -83,7 +83,7 @@ flowchart TB
 
 ## Phase 0 实现与快速上手（只读守护 + 诊断派单 + Hub 部署包）
 
-当前仓库已完成 **Phase 0a + Phase 0b** 纯 Go 静态二进制实现（`CGO_ENABLED=0`，无 CGO 依赖，内置纯 Go `modernc.org/sqlite` WAL 与官方 `cedar-policy/cedar-go` 策略引擎，13 个 Go 包均通过 `go test -race ./...`）。
+当前仓库已完成 **Phase 0a + Phase 0b** 纯 Go 静态二进制实现（`CGO_ENABLED=0`，无 CGO 依赖，内置纯 Go `modernc.org/sqlite` WAL 与官方 `cedar-policy/cedar-go` 策略引擎）。
 
 ### 构建、自检与交叉编译
 
@@ -93,20 +93,31 @@ make build               # 编译本机二进制 bin/aegisfleet
 make build-linux-amd64   # 交叉编译 Linux x86_64 静态二进制 bin/aegisfleet-linux-amd64（用于主 Hub）
 ```
 
+### 内置 Web 控制台
+
+```bash
+go run ./cmd/aegisfleet demo
+```
+
+打开终端打印的地址，默认是 `http://127.0.0.1:8787/`。Demo 使用临时数据展示 3 条合成故障、事件时间线、IncidentCard 和 Outbox 交付记录，无需配置、外部服务或前端构建工具。Demo 仅监听回环地址，可用 `--listen 127.0.0.1:8788` 更换端口。按 Ctrl+C 退出并清理临时数据。
+
+部署时，`aegisfleet serve` 在同一个 HTTP 监听地址的 `/` 提供控制台，并在启动日志中输出访问地址。可查看故障与证据、主机和集群、派单交付及运行护栏。配置 `webhook_token` 后，在 **Operator Token** 面板填入该 Token，即可进行 Ack、Takeover、Dismiss 或运行只读 R0 探针。未配置 Token 时，这些操作只接受回环连接。部署与 API 说明见 [主 Hub 部署指南](deploy/DEPLOY_HUB.md#内置-web-控制台)。
+
 ### CLI 用法
 
 ```bash
 aegisfleet version
 aegisfleet serve --config /etc/aegisfleet/config.yaml
+aegisfleet demo [--listen 127.0.0.1:8787]
 aegisfleet probe --config /etc/aegisfleet/config.yaml [--json]
 aegisfleet incident list --config /etc/aegisfleet/config.yaml [--open-only] [--json]
 aegisfleet incident show|ack|dismiss|takeover --config /etc/aegisfleet/config.yaml --id <incident-id> [--json]
 aegisfleet backup --config /etc/aegisfleet/config.yaml --out /var/backups/aegisfleet.db
 ```
 
-- **HTTP 接口**：`/healthz`、`/readyz`、`/webhooks/beszel`、`/webhooks/kuma`、`/webhooks/alert`（支持 Bearer / `X-Aegis-Token` 常量时间鉴权）、`/api/v1/incidents`、`/api/v1/incidents/{id}`。
+- **HTTP 接口**：`/healthz`、`/readyz`、`/webhooks/beszel`、`/webhooks/kuma`、`/webhooks/alert`（支持 Bearer / `X-Aegis-Token` 常量时间鉴权），控制台 API 位于 `/api/v1/`。
 - **生产部署包**：主 Hub 部署指南见 [deploy/DEPLOY_HUB.md](deploy/DEPLOY_HUB.md)，配套 [deploy/config.example.yaml](deploy/config.example.yaml)、[deploy/docker-compose.hub.yml](deploy/docker-compose.hub.yml)、[deploy/aegisfleet.service](deploy/aegisfleet.service) 与同网互盯脚本 [deploy/watchdog-peer.sh](deploy/watchdog-peer.sh)。
-- **代码结构**：`cmd/aegisfleet/`（CLI）、`internal/{domain,fsm,ingest,correlate,policy,adapter/host,adapter/k8s,diagnose,dispatch,verify,watchdog,app}/`、`policies/baseline.cedar`。
+- **代码结构**：`cmd/aegisfleet/`（CLI）、`internal/webui/`（嵌入式前端）、`internal/{domain,fsm,ingest,correlate,policy,adapter/host,adapter/k8s,diagnose,dispatch,verify,watchdog,app}/`、`policies/baseline.cedar`。
 
 ## 文档自动化校验
 

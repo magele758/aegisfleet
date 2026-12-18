@@ -26,10 +26,12 @@ type ProbeSummary struct {
 }
 
 type TargetHealth struct {
-	Plane     domain.Plane `json:"plane"`
-	TargetRef string       `json:"target_ref"`
-	Status    string       `json:"status"`
-	Symptoms  []string     `json:"symptoms,omitempty"`
+	Plane       domain.Plane `json:"plane"`
+	TargetRef   string       `json:"target_ref"`
+	Status      string       `json:"status"`
+	Symptoms    []string     `json:"symptoms,omitempty"`
+	factsCount  int
+	probeFailed bool
 }
 
 func (c *ControlPlane) ProbeOnce(ctx context.Context) (ProbeSummary, error) {
@@ -52,6 +54,8 @@ func (c *ControlPlane) sweep(ctx context.Context, ingestFaults bool) (ProbeSumma
 		probeCtx, cancel := context.WithTimeout(ctx, probeTimeout)
 		result, err := c.adapter(req.Plane).Probe(probeCtx, req)
 		cancel()
+		target.factsCount += len(result.Facts)
+		target.probeFailed = target.probeFailed || err != nil
 		status, symptoms := classifyProbe(req, result, err, c.diskWarn(req.TargetRef))
 		target.Status = mergeHealth(target.Status, status)
 		for _, symptom := range symptoms {

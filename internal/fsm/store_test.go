@@ -2380,6 +2380,563 @@ func TestOutboxTwoPhaseSendingRecoveryAndAmbiguous(t *testing.T) {
 	}
 }
 
+func TestOutboxRecentAndCountsByState(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("empty_table", func(t *testing.T) {
+		s := openTempStore(t, filepath.Join(t.TempDir(), "outbox_empty.db"), "hub-1")
+
+		for _, limit := range []int{-10, 0, 1, 100, 600} {
+			entries, err := s.ListRecentOutbox(ctx, limit)
+			if err != nil {
+				t.Fatalf("ListRecentOutbox(%d) on empty table failed: %v", limit, err)
+			}
+			if entries == nil {
+				t.Fatalf("ListRecentOutbox(%d) on empty table returned nil slice", limit)
+			}
+			if len(entries) != 0 {
+				t.Fatalf("ListRecentOutbox(%d) on empty table returned %d entries, want 0", limit, len(entries))
+			}
+			encoded, err := json.Marshal(entries)
+			if err != nil {
+				t.Fatalf("json.Marshal empty outbox slice: %v", err)
+			}
+			if string(encoded) != "[]" {
+				t.Fatalf("expected empty outbox slice JSON [], got %s", string(encoded))
+			}
+		}
+
+		counts, err := s.OutboxCountsByState(ctx)
+		if err != nil {
+			t.Fatalf("OutboxCountsByState on empty table failed: %v", err)
+		}
+		if counts == nil {
+			t.Fatalf("OutboxCountsByState on empty table returned nil map")
+		}
+		if len(counts) != 0 {
+			t.Fatalf("OutboxCountsByState on empty table returned %+v, want empty map", counts)
+		}
+		encodedCounts, err := json.Marshal(counts)
+		if err != nil {
+			t.Fatalf("json.Marshal empty outbox counts: %v", err)
+		}
+		if string(encodedCounts) != "{}" {
+			t.Fatalf("expected empty outbox counts JSON {}, got %s", string(encodedCounts))
+		}
+	})
+
+	t.Run("multi_state_ordering_tiebreak_and_truncation", func(t *testing.T) {
+		s := openTempStore(t, filepath.Join(t.TempDir(), "outbox_multi_state.db"), "hub-1")
+		base := time.Date(2026, 12, 18, 8, 0, 0, 0, time.UTC)
+		clock := newFakeClock(base)
+		s.setClock(clock.Now)
+
+		seed := []domain.OutboxEntry{
+			{
+				OutboxKey:   "obx-01-pending-oldest",
+				IncidentID:  "inc-linux-node-a-1",
+				Channel:     "feishu",
+				PayloadJSON: `{"target":"host:linux-node-a","symptom":"disk_high"}`,
+				UpdatedAt:   base.Add(1 * time.Second),
+			},
+			{
+				OutboxKey:   "obx-02-delivered-early",
+				IncidentID:  "inc-linux-node-b-1",
+				Channel:     "plannotator",
+				PayloadJSON: `{"target":"host:linux-node-b","symptom":"unit_failed"}`,
+				UpdatedAt:   base.Add(2 * time.Second),
+			},
+			{
+				OutboxKey:   "obx-03-failed",
+				IncidentID:  "inc-mac-node-a-1",
+				Channel:     "feishu",
+				PayloadJSON: `{"target":"host:mac-node-a","symptom":"launchd_exit"}`,
+				UpdatedAt:   base.Add(2 * time.Second),
+			},
+			{
+				OutboxKey:   "obx-04-ambiguous",
+				IncidentID:  "inc-k8s-worker-1",
+				Channel:     "feishu",
+				PayloadJSON: `{"target":"k8s:cluster-readonly/default/web","symptom":"crashloop"}`,
+				UpdatedAt:   base.Add(2 * time.Second),
+			},
+			// Insert obx-05-tie-b BEFORE obx-05-tie-a at the exact same timestamp to verify outbox_key ASC tie-breaking.
+			{
+				OutboxKey:   "obx-05-tie-b",
+				IncidentID:  "inc-linux-node-a-2",
+				Channel:     "plannotator",
+				PayloadJSON: `{"target":"host:linux-node-a","symptom":"oom"}`,
+				UpdatedAt:   base.Add(5 * time.Second),
+			},
+			{
+				OutboxKey:   "obx-05-tie-a",
+				IncidentID:  "inc-linux-node-b-2",
+				Channel:     "feishu",
+				PayloadJSON: `{"target":"host:linux-node-b","symptom":"oom"}`,
+				UpdatedAt:   base.Add(4 * time.Second),
+			},
+			{
+				OutboxKey:   "obx-06-delivered-latest",
+				IncidentID:  "inc-k8s-worker-2",
+				Channel:     "plannotator",
+				PayloadJSON: `{"target":"k8s:cluster-readonly/default/api","symptom":"probe_fail"}`,
+				UpdatedAt:   base.Add(3 * time.Second),
+			},
+		}
+		for _, entry := range seed {
+			if inserted, err := s.EnqueueOutbox(ctx, entry); err != nil || !inserted {
+				t.Fatalf("EnqueueOutbox(%s) failed: inserted=%v err=%v", entry.OutboxKey, inserted, err)
+			}
+		}
+
+		// Transition entries across all 5 states with deterministic timestamps:
+		// t+2s: obx-02-delivered-early -> delivered
+		clock.Advance(2 * time.Second)
+		if err := s.MarkOutboxDelivered(ctx, "obx-02-delivered-early"); err != nil {
+			t.Fatalf("MarkOutboxDelivered early: %v", err)
+		}
+
+		// t+3s: obx-03-failed -> sending -> failed (attempts=1)
+		clock.Advance(1 * time.Second)
+		if claimed, err := s.MarkOutboxSending(ctx, "obx-03-failed"); err != nil || !claimed {
+			t.Fatalf("MarkOutboxSending failed entry: claimed=%v err=%v", claimed, err)
+		}
+		if err := s.MarkOutboxFailed(ctx, "obx-03-failed", "http 503 upstream"); err != nil {
+			t.Fatalf("MarkOutboxFailed: %v", err)
+		}
+
+		// t+4s: obx-04-ambiguous -> sending -> ambiguous_sent (attempts=1)
+		clock.Advance(1 * time.Second)
+		if claimed, err := s.MarkOutboxSending(ctx, "obx-04-ambiguous"); err != nil || !claimed {
+			t.Fatalf("MarkOutboxSending ambiguous entry: claimed=%v err=%v", claimed, err)
+		}
+		if err := s.MarkOutboxAmbiguous(ctx, "obx-04-ambiguous", "interrupted in-flight"); err != nil {
+			t.Fatalf("MarkOutboxAmbiguous: %v", err)
+		}
+
+		// t+5s: obx-05-tie-a -> sending (exact same updated_at as obx-05-tie-b!)
+		clock.Advance(1 * time.Second)
+		if claimed, err := s.MarkOutboxSending(ctx, "obx-05-tie-a"); err != nil || !claimed {
+			t.Fatalf("MarkOutboxSending tie-a: claimed=%v err=%v", claimed, err)
+		}
+
+		// t+6s: obx-06-delivered-latest -> sending -> delivered (attempts=1)
+		clock.Advance(1 * time.Second)
+		if claimed, err := s.MarkOutboxSending(ctx, "obx-06-delivered-latest"); err != nil || !claimed {
+			t.Fatalf("MarkOutboxSending latest: claimed=%v err=%v", claimed, err)
+		}
+		if err := s.MarkOutboxDelivered(ctx, "obx-06-delivered-latest"); err != nil {
+			t.Fatalf("MarkOutboxDelivered latest: %v", err)
+		}
+
+		// Verify OutboxCountsByState across all 5 delivery states.
+		counts, err := s.OutboxCountsByState(ctx)
+		if err != nil {
+			t.Fatalf("OutboxCountsByState failed: %v", err)
+		}
+		wantCounts := map[string]int{
+			"pending":        2,
+			"sending":        1,
+			"delivered":      2,
+			"failed":         1,
+			"ambiguous_sent": 1,
+		}
+		if len(counts) != len(wantCounts) {
+			t.Fatalf("OutboxCountsByState len=%d (%+v), want %d (%+v)", len(counts), counts, len(wantCounts), wantCounts)
+		}
+		for state, want := range wantCounts {
+			if got := counts[state]; got != want {
+				t.Fatalf("OutboxCountsByState[%q] = %d, want %d (full=%+v)", state, got, want, counts)
+			}
+		}
+
+		// Verify ListRecentOutbox returns all 7 entries ordered by updated_at DESC, outbox_key ASC.
+		all, err := s.ListRecentOutbox(ctx, 20)
+		if err != nil {
+			t.Fatalf("ListRecentOutbox(20) failed: %v", err)
+		}
+		wantOrder := []struct {
+			key      string
+			state    string
+			attempts int
+			ts       time.Time
+		}{
+			{"obx-06-delivered-latest", "delivered", 1, base.Add(6 * time.Second)},
+			{"obx-05-tie-a", "sending", 1, base.Add(5 * time.Second)},
+			{"obx-05-tie-b", "pending", 0, base.Add(5 * time.Second)},
+			{"obx-04-ambiguous", "ambiguous_sent", 1, base.Add(4 * time.Second)},
+			{"obx-03-failed", "failed", 1, base.Add(3 * time.Second)},
+			{"obx-02-delivered-early", "delivered", 0, base.Add(2 * time.Second)},
+			{"obx-01-pending-oldest", "pending", 0, base.Add(1 * time.Second)},
+		}
+		if len(all) != len(wantOrder) {
+			t.Fatalf("ListRecentOutbox(20) len=%d, want %d", len(all), len(wantOrder))
+		}
+		for i, want := range wantOrder {
+			got := all[i]
+			if got.OutboxKey != want.key || got.DeliveryState != want.state || got.Attempts != want.attempts || !got.UpdatedAt.Equal(want.ts) {
+				t.Fatalf("ListRecentOutbox[%d] = {key=%q state=%q attempts=%d ts=%v}, want {key=%q state=%q attempts=%d ts=%v}",
+					i, got.OutboxKey, got.DeliveryState, got.Attempts, got.UpdatedAt,
+					want.key, want.state, want.attempts, want.ts)
+			}
+		}
+
+		// Verify truncation respects limit and preserves tie-break boundary.
+		top2, err := s.ListRecentOutbox(ctx, 2)
+		if err != nil {
+			t.Fatalf("ListRecentOutbox(2) failed: %v", err)
+		}
+		if len(top2) != 2 || top2[0].OutboxKey != "obx-06-delivered-latest" || top2[1].OutboxKey != "obx-05-tie-a" {
+			t.Fatalf("unexpected ListRecentOutbox(2): %+v", top2)
+		}
+
+		// Completing the sole 'sending' row removes 'sending' from counts and promotes it to the newest row.
+		clock.Advance(1 * time.Second)
+		if err := s.MarkOutboxDelivered(ctx, "obx-05-tie-a"); err != nil {
+			t.Fatalf("MarkOutboxDelivered tie-a: %v", err)
+		}
+		countsAfter, err := s.OutboxCountsByState(ctx)
+		if err != nil {
+			t.Fatalf("OutboxCountsByState after transition failed: %v", err)
+		}
+		if _, exists := countsAfter["sending"]; exists {
+			t.Fatalf("expected 'sending' key to be absent when count drops to 0, got %+v", countsAfter)
+		}
+		if countsAfter["delivered"] != 3 || countsAfter["pending"] != 2 || countsAfter["failed"] != 1 || countsAfter["ambiguous_sent"] != 1 {
+			t.Fatalf("unexpected counts after completing sending row: %+v", countsAfter)
+		}
+		top1, err := s.ListRecentOutbox(ctx, 1)
+		if err != nil {
+			t.Fatalf("ListRecentOutbox(1) failed: %v", err)
+		}
+		if len(top1) != 1 || top1[0].OutboxKey != "obx-05-tie-a" || top1[0].DeliveryState != "delivered" {
+			t.Fatalf("expected obx-05-tie-a to become newest entry after update, got %+v", top1)
+		}
+	})
+
+	t.Run("limit_default_and_clamp", func(t *testing.T) {
+		s := openTempStore(t, ":memory:", "hub-limit-test")
+		base := time.Date(2026, 12, 18, 9, 0, 0, 0, time.UTC)
+
+		const totalRows = 520
+		for i := 0; i < totalRows; i++ {
+			state := "pending"
+			switch i % 5 {
+			case 1:
+				state = "sending"
+			case 2:
+				state = "delivered"
+			case 3:
+				state = "failed"
+			case 4:
+				state = "ambiguous_sent"
+			}
+			entry := domain.OutboxEntry{
+				OutboxKey:     fmt.Sprintf("obx-%04d", i),
+				IncidentID:    fmt.Sprintf("inc-node-%02d", i%10),
+				Channel:       "feishu",
+				PayloadJSON:   fmt.Sprintf(`{"seq":%d}`, i),
+				DeliveryState: state,
+				Attempts:      i % 4,
+				UpdatedAt:     base.Add(time.Duration(i) * time.Second),
+			}
+			if inserted, err := s.EnqueueOutbox(ctx, entry); err != nil || !inserted {
+				t.Fatalf("EnqueueOutbox(%d) failed: inserted=%v err=%v", i, inserted, err)
+			}
+		}
+
+		// Default limit when limit <= 0 is 100.
+		for _, rawLimit := range []int{0, -1, -250} {
+			entries, err := s.ListRecentOutbox(ctx, rawLimit)
+			if err != nil {
+				t.Fatalf("ListRecentOutbox(%d) failed: %v", rawLimit, err)
+			}
+			if len(entries) != 100 {
+				t.Fatalf("ListRecentOutbox(%d) len=%d, want 100", rawLimit, len(entries))
+			}
+			if entries[0].OutboxKey != "obx-0519" || entries[99].OutboxKey != "obx-0420" {
+				t.Fatalf("ListRecentOutbox(%d) range = [%s .. %s], want [obx-0519 .. obx-0420]",
+					rawLimit, entries[0].OutboxKey, entries[99].OutboxKey)
+			}
+		}
+
+		// Exact limit within (0, 500].
+		exact25, err := s.ListRecentOutbox(ctx, 25)
+		if err != nil {
+			t.Fatalf("ListRecentOutbox(25) failed: %v", err)
+		}
+		if len(exact25) != 25 || exact25[0].OutboxKey != "obx-0519" || exact25[24].OutboxKey != "obx-0495" {
+			t.Fatalf("ListRecentOutbox(25) mismatch: len=%d first=%s last=%s",
+				len(exact25), exact25[0].OutboxKey, exact25[len(exact25)-1].OutboxKey)
+		}
+
+		// Clamp limit > 500 to 500.
+		for _, rawLimit := range []int{500, 501, 2000} {
+			entries, err := s.ListRecentOutbox(ctx, rawLimit)
+			if err != nil {
+				t.Fatalf("ListRecentOutbox(%d) failed: %v", rawLimit, err)
+			}
+			if len(entries) != 500 {
+				t.Fatalf("ListRecentOutbox(%d) len=%d, want 500", rawLimit, len(entries))
+			}
+			if entries[0].OutboxKey != "obx-0519" || entries[499].OutboxKey != "obx-0020" {
+				t.Fatalf("ListRecentOutbox(%d) range = [%s .. %s], want [obx-0519 .. obx-0020]",
+					rawLimit, entries[0].OutboxKey, entries[499].OutboxKey)
+			}
+		}
+
+		counts, err := s.OutboxCountsByState(ctx)
+		if err != nil {
+			t.Fatalf("OutboxCountsByState(520 rows) failed: %v", err)
+		}
+		sum := 0
+		for _, n := range counts {
+			sum += n
+		}
+		if sum != totalRows {
+			t.Fatalf("OutboxCountsByState total=%d (%+v), want %d", sum, counts, totalRows)
+		}
+		for _, st := range []string{"pending", "sending", "delivered", "failed", "ambiguous_sent"} {
+			if counts[st] != totalRows/5 {
+				t.Fatalf("OutboxCountsByState[%q]=%d, want %d", st, counts[st], totalRows/5)
+			}
+		}
+	})
+
+	t.Run("closed_store_and_canceled_context", func(t *testing.T) {
+		s, err := Open(filepath.Join(t.TempDir(), "outbox_closed.db"), "hub-closed")
+		if err != nil {
+			t.Fatalf("Open failed: %v", err)
+		}
+
+		canceledCtx, cancel := context.WithCancel(ctx)
+		cancel()
+		if _, err := s.ListRecentOutbox(canceledCtx, 10); err == nil {
+			t.Fatalf("expected error from ListRecentOutbox with canceled context")
+		}
+		if _, err := s.OutboxCountsByState(canceledCtx); err == nil {
+			t.Fatalf("expected error from OutboxCountsByState with canceled context")
+		}
+
+		if err := s.Close(); err != nil {
+			t.Fatalf("Close failed: %v", err)
+		}
+		if _, err := s.ListRecentOutbox(ctx, 10); !errors.Is(err, ErrStoreClosed) {
+			t.Fatalf("expected ErrStoreClosed from ListRecentOutbox after Close, got %v", err)
+		}
+		if _, err := s.OutboxCountsByState(ctx); !errors.Is(err, ErrStoreClosed) {
+			t.Fatalf("expected ErrStoreClosed from OutboxCountsByState after Close, got %v", err)
+		}
+	})
+}
+
+func TestOutboxReadQueriesConcurrentSafety(t *testing.T) {
+	ctx := context.Background()
+	s := openTempStore(t, filepath.Join(t.TempDir(), "outbox_concurrent.db"), "hub-concurrent")
+
+	const initialRows = 5
+	for i := 0; i < initialRows; i++ {
+		key := fmt.Sprintf("obx-seed-%02d", i)
+		if inserted, err := s.EnqueueOutbox(ctx, domain.OutboxEntry{
+			OutboxKey:   key,
+			IncidentID:  fmt.Sprintf("inc-linux-node-%02d", i),
+			Channel:     "feishu",
+			PayloadJSON: fmt.Sprintf(`{"seed":%d}`, i),
+		}); err != nil || !inserted {
+			t.Fatalf("seed EnqueueOutbox(%s) failed: inserted=%v err=%v", key, inserted, err)
+		}
+	}
+	if err := s.MarkOutboxDelivered(ctx, "obx-seed-00"); err != nil {
+		t.Fatalf("seed deliver: %v", err)
+	}
+	if _, err := s.MarkOutboxSending(ctx, "obx-seed-01"); err != nil {
+		t.Fatalf("seed sending: %v", err)
+	}
+	if err := s.MarkOutboxFailed(ctx, "obx-seed-02", "http 502"); err != nil {
+		t.Fatalf("seed failed: %v", err)
+	}
+	if _, err := s.MarkOutboxSending(ctx, "obx-seed-03"); err != nil {
+		t.Fatalf("seed sending before ambiguous: %v", err)
+	}
+	if err := s.MarkOutboxAmbiguous(ctx, "obx-seed-03", "crash recovery"); err != nil {
+		t.Fatalf("seed ambiguous: %v", err)
+	}
+
+	const (
+		numWriters = 3
+		writerOps  = 6
+		numReaders = 4
+		readerOps  = 15
+	)
+
+	var (
+		wg    sync.WaitGroup
+		errMu sync.Mutex
+		errs  []error
+	)
+	recordErr := func(err error) {
+		if err == nil {
+			return
+		}
+		errMu.Lock()
+		errs = append(errs, err)
+		errMu.Unlock()
+	}
+
+	for w := 0; w < numWriters; w++ {
+		wg.Add(1)
+		go func(workerID int) {
+			defer wg.Done()
+			for i := 0; i < writerOps; i++ {
+				key := fmt.Sprintf("obx-w%d-i%02d", workerID, i)
+				if _, err := s.EnqueueOutbox(ctx, domain.OutboxEntry{
+					OutboxKey:   key,
+					IncidentID:  fmt.Sprintf("inc-worker-node-%d-%d", workerID, i),
+					Channel:     "plannotator",
+					PayloadJSON: fmt.Sprintf(`{"worker":%d,"op":%d}`, workerID, i),
+				}); err != nil {
+					recordErr(fmt.Errorf("writer %d-%d EnqueueOutbox: %w", workerID, i, err))
+					return
+				}
+
+				switch i % 4 {
+				case 0:
+					if _, err := s.MarkOutboxSending(ctx, key); err != nil {
+						recordErr(fmt.Errorf("writer %d-%d MarkOutboxSending: %w", workerID, i, err))
+						return
+					}
+					if err := s.MarkOutboxDelivered(ctx, key); err != nil {
+						recordErr(fmt.Errorf("writer %d-%d MarkOutboxDelivered: %w", workerID, i, err))
+						return
+					}
+				case 1:
+					if _, err := s.MarkOutboxSending(ctx, key); err != nil {
+						recordErr(fmt.Errorf("writer %d-%d MarkOutboxSending: %w", workerID, i, err))
+						return
+					}
+					if err := s.MarkOutboxFailed(ctx, key, "temporary timeout"); err != nil {
+						recordErr(fmt.Errorf("writer %d-%d MarkOutboxFailed: %w", workerID, i, err))
+						return
+					}
+				case 2:
+					if _, err := s.MarkOutboxSending(ctx, key); err != nil {
+						recordErr(fmt.Errorf("writer %d-%d MarkOutboxSending: %w", workerID, i, err))
+						return
+					}
+					if err := s.MarkOutboxAmbiguous(ctx, key, "simulated interrupted send"); err != nil {
+						recordErr(fmt.Errorf("writer %d-%d MarkOutboxAmbiguous: %w", workerID, i, err))
+						return
+					}
+				case 3:
+					// Leave as pending or sending to keep active mix while readers scan.
+					if workerID%2 == 0 {
+						if _, err := s.MarkOutboxSending(ctx, key); err != nil {
+							recordErr(fmt.Errorf("writer %d-%d MarkOutboxSending: %w", workerID, i, err))
+							return
+						}
+					}
+				}
+			}
+		}(w)
+	}
+
+	for r := 0; r < numReaders; r++ {
+		wg.Add(1)
+		go func(readerID int) {
+			defer wg.Done()
+			limits := []int{0, 5, 100, 600}
+			for i := 0; i < readerOps; i++ {
+				reqLimit := limits[i%len(limits)]
+				effectiveLimit := reqLimit
+				if effectiveLimit <= 0 {
+					effectiveLimit = 100
+				} else if effectiveLimit > 500 {
+					effectiveLimit = 500
+				}
+
+				entries, err := s.ListRecentOutbox(ctx, reqLimit)
+				if err != nil {
+					recordErr(fmt.Errorf("reader %d-%d ListRecentOutbox(%d): %w", readerID, i, reqLimit, err))
+					return
+				}
+				if entries == nil {
+					recordErr(fmt.Errorf("reader %d-%d ListRecentOutbox(%d) returned nil", readerID, i, reqLimit))
+					return
+				}
+				if len(entries) > effectiveLimit {
+					recordErr(fmt.Errorf("reader %d-%d ListRecentOutbox(%d) len=%d exceeds effective limit %d", readerID, i, reqLimit, len(entries), effectiveLimit))
+					return
+				}
+				for j := 1; j < len(entries); j++ {
+					prev := entries[j-1]
+					cur := entries[j]
+					if prev.UpdatedAt.Before(cur.UpdatedAt) || (prev.UpdatedAt.Equal(cur.UpdatedAt) && prev.OutboxKey >= cur.OutboxKey) {
+						recordErr(fmt.Errorf("reader %d-%d out-of-order entries at %d: prev=(%s,%v) cur=(%s,%v)",
+							readerID, i, j, prev.OutboxKey, prev.UpdatedAt, cur.OutboxKey, cur.UpdatedAt))
+						return
+					}
+				}
+
+				counts, err := s.OutboxCountsByState(ctx)
+				if err != nil {
+					recordErr(fmt.Errorf("reader %d-%d OutboxCountsByState: %w", readerID, i, err))
+					return
+				}
+				if counts == nil {
+					recordErr(fmt.Errorf("reader %d-%d OutboxCountsByState returned nil", readerID, i))
+					return
+				}
+				total := 0
+				for st, n := range counts {
+					if n <= 0 {
+						recordErr(fmt.Errorf("reader %d-%d OutboxCountsByState returned non-positive count %d for %q", readerID, i, n, st))
+						return
+					}
+					total += n
+				}
+				if total < initialRows {
+					recordErr(fmt.Errorf("reader %d-%d OutboxCountsByState total=%d < initialRows=%d", readerID, i, total, initialRows))
+					return
+				}
+			}
+		}(r)
+	}
+
+	wg.Wait()
+	if len(errs) > 0 {
+		t.Fatalf("concurrent outbox read/write encountered %d error(s); first: %v", len(errs), errs[0])
+	}
+
+	const expectedTotal = initialRows + numWriters*writerOps
+	finalCounts, err := s.OutboxCountsByState(ctx)
+	if err != nil {
+		t.Fatalf("final OutboxCountsByState failed: %v", err)
+	}
+	gotTotal := 0
+	for _, n := range finalCounts {
+		gotTotal += n
+	}
+	if gotTotal != expectedTotal {
+		t.Fatalf("final OutboxCountsByState total=%d (%+v), want %d", gotTotal, finalCounts, expectedTotal)
+	}
+
+	finalEntries, err := s.ListRecentOutbox(ctx, 500)
+	if err != nil {
+		t.Fatalf("final ListRecentOutbox(500) failed: %v", err)
+	}
+	if len(finalEntries) != expectedTotal {
+		t.Fatalf("final ListRecentOutbox(500) len=%d, want %d", len(finalEntries), expectedTotal)
+	}
+	for j := 1; j < len(finalEntries); j++ {
+		prev := finalEntries[j-1]
+		cur := finalEntries[j]
+		if prev.UpdatedAt.Before(cur.UpdatedAt) || (prev.UpdatedAt.Equal(cur.UpdatedAt) && prev.OutboxKey >= cur.OutboxKey) {
+			t.Fatalf("final ListRecentOutbox out of order at %d: prev=(%s,%v) cur=(%s,%v)",
+				j, prev.OutboxKey, prev.UpdatedAt, cur.OutboxKey, cur.UpdatedAt)
+		}
+	}
+}
+
 func TestOnlineBackupAndConcurrentSafety(t *testing.T) {
 	ctx := context.Background()
 	tmpDir := t.TempDir()

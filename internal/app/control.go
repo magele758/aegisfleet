@@ -34,6 +34,8 @@ type ControlPlane struct {
 	channels   []string
 	now        func() time.Time
 	defaults   domain.RuntimeDefaults
+	startedAt  time.Time
+	version    string
 	lastPoll   atomic.Pointer[time.Time]
 
 	// Serialize the incident lifecycle and page budget for each target.
@@ -48,6 +50,7 @@ type options struct {
 	hasDispatchers bool
 	skipReplay     bool
 	now            func() time.Time
+	version        string
 }
 
 type Option func(*options)
@@ -73,6 +76,11 @@ func WithNow(now func() time.Time) Option {
 	return func(o *options) { o.now = now }
 }
 
+// WithVersion supplies the running binary's version for the web console.
+func WithVersion(version string) Option {
+	return func(o *options) { o.version = version }
+}
+
 // WithStartupOutboxDisabled lets standalone inspection skip startup probes and delivery.
 func WithStartupOutboxDisabled() Option {
 	return func(o *options) { o.skipReplay = true }
@@ -85,7 +93,7 @@ func New(cfg domain.AegisConfig, opts ...Option) (*ControlPlane, error) {
 	if err := cfg.Validate(); err != nil {
 		return nil, err
 	}
-	var o options
+	o := options{version: "phase0-stage-b"}
 	for _, option := range opts {
 		option(&o)
 	}
@@ -103,6 +111,7 @@ func New(cfg domain.AegisConfig, opts ...Option) (*ControlPlane, error) {
 	}
 	c := &ControlPlane{
 		cfg: cfg, store: store, policy: pep, defaults: defaults, now: o.now,
+		startedAt: time.Now(), version: o.version,
 		correlator: correlate.NewCorrelator(defaults),
 		host:       o.host, k8s: o.k8s,
 	}
@@ -120,7 +129,7 @@ func New(cfg domain.AegisConfig, opts ...Option) (*ControlPlane, error) {
 	if !o.hasDispatchers {
 		o.dispatchers, err = configuredDispatchers(cfg.Dispatch)
 		if err != nil {
-			return nil, errors.Join(err, store.Close())
+			return nil, errors.Join(err, c.Close())
 		}
 	}
 	for _, d := range o.dispatchers {
@@ -134,17 +143,17 @@ func New(cfg domain.AegisConfig, opts ...Option) (*ControlPlane, error) {
 	ctx := context.Background()
 	if !o.skipReplay {
 		if err := c.recoverStartup(ctx); err != nil {
-			return nil, errors.Join(err, store.Close())
+			return nil, errors.Join(err, c.Close())
 		}
 	}
 	if err := c.recoverNotifications(ctx, !o.skipReplay); err != nil {
-		return nil, errors.Join(err, store.Close())
+		return nil, errors.Join(err, c.Close())
 	}
 	if !o.skipReplay {
 		ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 		defer cancel()
 		if _, _, err := c.FlushOutbox(ctx); err != nil && !errors.Is(err, context.DeadlineExceeded) {
-			return nil, errors.Join(err, store.Close())
+			return nil, errors.Join(err, c.Close())
 		}
 	}
 	return c, nil

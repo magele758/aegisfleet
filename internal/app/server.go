@@ -23,6 +23,7 @@ import (
 	"github.com/magele758/aegisfleet/internal/fsm"
 	"github.com/magele758/aegisfleet/internal/ingest"
 	"github.com/magele758/aegisfleet/internal/watchdog"
+	"github.com/magele758/aegisfleet/internal/webui"
 )
 
 const (
@@ -31,7 +32,7 @@ const (
 	shutdownWait   = 10 * time.Second
 )
 
-// Handler exposes telemetry ingestion and read-only incident queries over HTTP.
+// Handler exposes telemetry ingestion and the embedded operator console over HTTP.
 func (c *ControlPlane) Handler() http.Handler {
 	mux := http.NewServeMux()
 	health := watchdog.HealthzHandler(c.cfg.HubID, func() error {
@@ -39,10 +40,16 @@ func (c *ControlPlane) Handler() http.Handler {
 	})
 	mux.Handle("/healthz", health)
 	mux.Handle("/readyz", health)
-	mux.Handle("POST /webhooks/beszel", c.webhook(ingest.ParseBeszelWebhook, true))
-	mux.Handle("POST /webhooks/kuma", c.webhook(ingest.ParseUptimeKumaWebhook, true))
-	mux.Handle("POST /webhooks/alert", c.webhook(ingest.ParseGenericAlertWebhook, false))
-	c.incidentQueries(mux)
+	webhooks := http.NewServeMux()
+	webhooks.Handle("POST /webhooks/beszel", c.webhook(ingest.ParseBeszelWebhook, true))
+	webhooks.Handle("POST /webhooks/kuma", c.webhook(ingest.ParseUptimeKumaWebhook, true))
+	webhooks.Handle("POST /webhooks/alert", c.webhook(ingest.ParseGenericAlertWebhook, false))
+	mux.Handle("/webhooks/", webhooks)
+	api := http.NewServeMux()
+	c.incidentQueries(api)
+	c.consoleRoutes(api)
+	mux.Handle("/api/v1/", api)
+	mux.Handle("/", webui.Handler())
 	return mux
 }
 
@@ -212,19 +219,21 @@ func (c *ControlPlane) incidentQueries(mux *http.ServeMux) {
 func (c *ControlPlane) controlHandler() http.Handler {
 	mux := http.NewServeMux()
 	c.incidentQueries(mux)
-	mux.HandleFunc("GET /api/v1/incidents/{id}/card", func(w http.ResponseWriter, r *http.Request) {
-		card, err := c.IncidentCard(r.Context(), r.PathValue("id"))
-		if err != nil {
-			writeControlError(w, err)
-			return
-		}
-		writeJSON(w, http.StatusOK, card)
-	})
+	mux.HandleFunc("GET /api/v1/incidents/{id}/card", c.serveIncidentCard)
 	mux.HandleFunc("POST /api/v1/incidents/{id}/ack", humanHandler(c.AckIncident))
 	mux.HandleFunc("POST /api/v1/incidents/{id}/dismiss", humanHandler(c.DismissIncident))
 	mux.HandleFunc("POST /api/v1/incidents/{id}/takeover", humanHandler(c.TakeoverIncident))
 	mux.HandleFunc("POST /api/v1/backup", c.serveBackup)
 	return mux
+}
+
+func (c *ControlPlane) serveIncidentCard(w http.ResponseWriter, r *http.Request) {
+	card, err := c.IncidentCard(r.Context(), r.PathValue("id"))
+	if err != nil {
+		writeControlError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, card)
 }
 
 func humanHandler(apply func(context.Context, string, string) (domain.Incident, error)) http.HandlerFunc {
@@ -460,6 +469,9 @@ func (c *ControlPlane) Serve(ctx context.Context) error {
 	for _, entry := range servers {
 		go func() { serveErrors <- entry.server.Serve(entry.listener) }()
 	}
+	slog.Info("AegisFleet Web console listening", "console_url", (&url.URL{
+		Scheme: "http", Host: network.Addr().String(), Path: "/",
+	}).String())
 
 	workCtx, stopWork := context.WithCancel(ctx)
 	var workers sync.WaitGroup

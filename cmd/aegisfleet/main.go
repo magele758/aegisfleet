@@ -25,6 +25,7 @@ import (
 const usage = `Usage:
   aegisfleet version
   aegisfleet serve --config <path>
+  aegisfleet demo [--listen 127.0.0.1:8787]
   aegisfleet probe --config <path> [--json]
   aegisfleet incident list --config <path> [--open-only] [--json]
   aegisfleet incident show|ack|dismiss|takeover --config <path> --id <id> [--json]
@@ -66,6 +67,16 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 			return err
 		}
 		return serve(ctx, cfg)
+	case "demo":
+		flags := commandFlags("demo", stderr)
+		listen := flags.String("listen", "127.0.0.1:8787", "loopback HTTP listen address")
+		if err := flags.Parse(args[1:]); err != nil {
+			return err
+		}
+		if flags.NArg() != 0 {
+			return fmt.Errorf("unexpected arguments %q", flags.Args())
+		}
+		return demo(ctx, *listen, stdout)
 	case "probe":
 		flags := commandFlags("probe", stderr)
 		config := flags.String("config", "", "YAML configuration path")
@@ -119,7 +130,7 @@ func readConfig(config string) (domain.AegisConfig, error) {
 }
 
 func serve(ctx context.Context, cfg domain.AegisConfig) (err error) {
-	plane, err := app.New(cfg)
+	plane, err := app.New(cfg, app.WithVersion(version))
 	if err != nil {
 		return err
 	}

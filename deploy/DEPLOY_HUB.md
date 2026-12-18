@@ -129,6 +129,29 @@ curl -fsS "http://<hub-tailscale-ip>:8787/readyz"
 
 `/healthz` 与 `/readyz` 返回含 `status`、`hub_id`、`uptime_seconds` 的 JSON。`/healthz` 检查进程是否响应。`/readyz` 检查 SQLite 可读写和 Cedar 策略已加载，失败时返回 HTTP 503 和 `status=not_ready`。
 
+### 内置 Web 控制台
+
+从 `journalctl -u aegisfleet.service` 查看 `serve` 启动时记录的控制台 URL，或者直接打开 `http://<hub-tailscale-ip>:8787/`。前端资源由 `aegisfleet` 二进制提供。**Incidents** 显示故障卡片和状态机时间线，**Fleet & Probes** 显示主机、集群及 R0 探针结果，**Outbox & Dispatch** 显示派单交付和 `ambiguous_sent` 隔离记录，**Guardrails & Runtime** 显示自治天花板、Advisor 与 Watchdog 状态。
+
+控制台页面和只读 API 对能访问监听地址的客户端开放。将 `listen_addr` 绑定到回环或 Hub 的 tailnet 地址，并通过 tailnet ACL 限制远程访问。总览只返回运行状态和资源元数据，密钥、Webhook URL、Snitch URL、SSH 连接地址和 kubeconfig 均不包含在响应中。事件时间线和 Outbox 省略原始载荷，Outbox 会对交付错误中的 Webhook URL 脱敏。
+
+远程执行 Ack、Takeover、Dismiss 或 R0 探针前，在 **Operator Token** 面板输入 `AEGIS_WEBHOOK_TOKEN`，浏览器按标签页在会话中保存 Token。未配置 `webhook_token` 时，这些操作仅接受直接来自回环地址的连接。经本机反向代理转发远程请求时也应配置 Token，因为回环检查以 Hub 接收到的 TCP 连接地址为准。
+
+| 方法与路径 | 用途 |
+| --- | --- |
+| `GET /api/v1/overview` | Hub 就绪状态、最近轮询时间、资源清单及故障和交付计数 |
+| `GET /api/v1/incidents?open-only=true` | 故障列表。`open-only=false` 包含已结束的故障 |
+| `GET /api/v1/incidents/{id}` | 故障记录 |
+| `GET /api/v1/incidents/{id}/card` | IncidentCard 和诊断证据摘要 |
+| `GET /api/v1/incidents/{id}/events` | 脱敏状态机时间线 |
+| `GET /api/v1/outbox?limit=100` | 最近的脱敏交付记录，最多 500 条。创建时间无法从事件记录恢复时，`created_at` 为 `null` |
+| `POST /api/v1/incidents/{id}/ack` | 确认故障，提交 `{"actor":"operator"}` |
+| `POST /api/v1/incidents/{id}/takeover` | 接管故障，提交 `{"actor":"operator"}` |
+| `POST /api/v1/incidents/{id}/dismiss` | 提交 `{"actor":"operator"}` 关闭故障。未能验证恢复时返回 HTTP 409 |
+| `POST /api/v1/probe` | 运行只读 R0 探针，请求体为 `{}` 或留空，结果不写入故障记录 |
+
+直接调用 POST API 时，请使用 `X-Aegis-Console: 1`、`X-Aegis-Token` 或 `Authorization` 请求头，并以 `application/json` 发送 JSON。配置了 Token 的 Hub 要求 `X-Aegis-Token: <token>` 或 `Authorization: Bearer <token>`。表单和纯文本内容类型返回 HTTP 403。
+
 ### 原生告警 Webhook
 
 两个遥测容器直接发送原生 JSON 到 Hub。首次告警按通知预算发送飞书卡片。使用测试监控触发一次 DOWN 或阈值告警，用 `sudo -u aegisfleet aegisfleet incident list --config /etc/aegisfleet/config.yaml` 查验 Incident，并确认飞书收到卡片。
@@ -204,6 +227,7 @@ scp /var/lib/aegisfleet/backups/aegisfleet.db \
 
 - `systemctl is-active aegisfleet` 为 `active`
 - `curl` Hub 的 `/healthz` 与 `/readyz` 均为 `status=ok`
+- 在受信任的 tailnet 客户端打开控制台，确认就绪状态、资源清单和交付记录能加载。用 Operator Token 执行一次只读 R0 探针并查看结果
 - `docker compose ps` 中 `beszel-hub`、`uptime-kuma` 为 healthy
 - 停掉 Hub 上的 `aegisfleet` 后：Snitch 告警，`peer-node` 在约 2 分钟内发一条飞书且不连发；Beszel Agent 继续采集且不重启业务
 - 恢复进程后，互盯脚本发一条恢复通知

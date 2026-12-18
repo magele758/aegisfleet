@@ -15,7 +15,11 @@ import (
 	"github.com/magele758/aegisfleet/internal/domain"
 )
 
-const snapshotRefPrefix = "snap://sha256/"
+const (
+	snapshotRefPrefix        = "snap://sha256/"
+	defaultRecentOutboxLimit = 100
+	maxRecentOutboxLimit     = 500
+)
 
 // PutSnapshot stores a raw evidence payload in the content-addressed evidence_snapshots
 // table and returns its canonical snap://sha256/<hex> reference and lowercase SHA-256 hex digest.
@@ -440,6 +444,162 @@ func (s *Store) ListSendingOutbox(ctx context.Context) ([]domain.OutboxEntry, er
 		return nil, err
 	}
 	return entries, nil
+}
+
+// OutboxAuditEntry is a sanitized outbox projection without raw payload_json,
+// used by read-only operational consoles and delivery audit views.
+type OutboxAuditEntry struct {
+	OutboxKey     string
+	IncidentID    string
+	Channel       string
+	DeliveryState string
+	Attempts      int
+	LastError     string
+	CreatedAt     *time.Time
+	UpdatedAt     time.Time
+}
+
+// ListRecentOutboxAudit returns up to limit sanitized outbox audit rows
+// (omitting payload_json, including last_error and journal event creation time),
+// ordered newest-first by updated_at DESC then outbox_key ASC.
+// Limits <= 0 default to 100, and limits > 500 are clamped to 500.
+func (s *Store) ListRecentOutboxAudit(ctx context.Context, limit int) ([]OutboxAuditEntry, error) {
+	if limit <= 0 {
+		limit = defaultRecentOutboxLimit
+	} else if limit > maxRecentOutboxLimit {
+		limit = maxRecentOutboxLimit
+	}
+
+	entries := make([]OutboxAuditEntry, 0)
+	err := s.withReadTx(ctx, func(tx *sql.Tx) error {
+		const query = `
+			WITH recent AS (
+				SELECT outbox_key, incident_id, channel, delivery_state, attempts, last_error, updated_at
+				FROM dispatch_outbox
+				ORDER BY updated_at DESC, outbox_key ASC
+				LIMIT ?
+			)
+			SELECT o.outbox_key, o.incident_id, o.channel, o.delivery_state, o.attempts,
+			       COALESCE(o.last_error, ''), COALESCE(e.ts, ''), o.updated_at
+			FROM recent o
+			LEFT JOIN incident_events e ON e.incident_id = o.incident_id
+			  AND o.outbox_key = printf('%s:%012d:%s', e.incident_id, e.seq, o.channel)
+			ORDER BY o.updated_at DESC, o.outbox_key ASC`
+		rows, err := tx.QueryContext(ctx, query, limit)
+		if err != nil {
+			return fmt.Errorf("fsm: list recent outbox audit: %w", err)
+		}
+		defer rows.Close()
+
+		for rows.Next() {
+			var (
+				row       OutboxAuditEntry
+				createdAt string
+				updatedAt string
+			)
+			if err := rows.Scan(
+				&row.OutboxKey,
+				&row.IncidentID,
+				&row.Channel,
+				&row.DeliveryState,
+				&row.Attempts,
+				&row.LastError,
+				&createdAt,
+				&updatedAt,
+			); err != nil {
+				return fmt.Errorf("fsm: scan outbox audit row: %w", err)
+			}
+			ts, err := parseTime(updatedAt)
+			if err != nil {
+				return fmt.Errorf("fsm: parse outbox updated_at: %w", err)
+			}
+			row.UpdatedAt = ts
+			if createdAt != "" {
+				cts, err := parseTime(createdAt)
+				if err != nil {
+					return fmt.Errorf("fsm: parse outbox created_at: %w", err)
+				}
+				row.CreatedAt = &cts
+			}
+			entries = append(entries, row)
+		}
+		if err := rows.Err(); err != nil {
+			return fmt.Errorf("fsm: iterate outbox audit rows: %w", err)
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return entries, nil
+}
+
+// ListRecentOutbox returns up to limit outbox entries across all delivery states,
+// ordered newest-first by updated_at DESC then outbox_key ASC.
+// Limits <= 0 default to 100, and limits > 500 are clamped to 500.
+// An empty table returns a non-nil empty slice.
+func (s *Store) ListRecentOutbox(ctx context.Context, limit int) ([]domain.OutboxEntry, error) {
+	if limit <= 0 {
+		limit = defaultRecentOutboxLimit
+	} else if limit > maxRecentOutboxLimit {
+		limit = maxRecentOutboxLimit
+	}
+
+	var entries []domain.OutboxEntry
+	err := s.withReadTx(ctx, func(tx *sql.Tx) error {
+		var err error
+		entries, err = queryOutboxEntriesTx(ctx, tx,
+			`SELECT outbox_key, incident_id, channel, payload_json, delivery_state, attempts, updated_at
+			 FROM dispatch_outbox
+			 ORDER BY updated_at DESC, outbox_key ASC
+			 LIMIT ?`,
+			limit,
+		)
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+	if entries == nil {
+		entries = make([]domain.OutboxEntry, 0)
+	}
+	return entries, nil
+}
+
+// OutboxCountsByState returns the number of dispatch_outbox entries aggregated by
+// delivery_state. An empty table returns a non-nil empty map.
+func (s *Store) OutboxCountsByState(ctx context.Context) (map[string]int, error) {
+	counts := make(map[string]int)
+	err := s.withReadTx(ctx, func(tx *sql.Tx) error {
+		rows, err := tx.QueryContext(ctx,
+			`SELECT delivery_state, COUNT(*)
+			 FROM dispatch_outbox
+			 GROUP BY delivery_state`,
+		)
+		if err != nil {
+			return fmt.Errorf("fsm: count outbox by state: %w", err)
+		}
+		defer rows.Close()
+
+		for rows.Next() {
+			var (
+				state string
+				count int
+			)
+			if err := rows.Scan(&state, &count); err != nil {
+				return fmt.Errorf("fsm: scan outbox state count: %w", err)
+			}
+			counts[state] = count
+		}
+		if err := rows.Err(); err != nil {
+			return fmt.Errorf("fsm: iterate outbox state counts: %w", err)
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return counts, nil
 }
 
 // MarkOutboxAmbiguous transitions an interrupted non-idempotent outbox entry to

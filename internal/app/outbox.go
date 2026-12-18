@@ -15,6 +15,8 @@ import (
 	"github.com/magele758/aegisfleet/internal/fsm"
 )
 
+const journalOutboxKeyFormat = "%s:%012d:%s"
+
 type outboxStore struct {
 	*fsm.Store
 	channels    []string
@@ -151,7 +153,7 @@ func (c *ControlPlane) enqueueCard(ctx context.Context, inc domain.Incident, j i
 		if !slices.Contains(c.channels, channel) {
 			continue
 		}
-		key := fmt.Sprintf("%s:%012d:%s", inc.IncidentID, event.Seq, channel)
+		key := fmt.Sprintf(journalOutboxKeyFormat, inc.IncidentID, event.Seq, channel)
 		if _, err := c.store.EnqueueOutbox(ctx, domain.OutboxEntry{
 			OutboxKey: key, IncidentID: inc.IncidentID, Channel: channel,
 			PayloadJSON: string(payload), UpdatedAt: event.Timestamp,
