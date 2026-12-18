@@ -1,0 +1,335 @@
+package app
+
+import (
+	"context"
+	"errors"
+	"net/url"
+	"regexp"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/magele758/aegisfleet/internal/diagnose"
+	"github.com/magele758/aegisfleet/internal/domain"
+	"github.com/magele758/aegisfleet/internal/fsm"
+	"github.com/magele758/aegisfleet/internal/ingest"
+)
+
+const probeTimeout = 30 * time.Second
+
+var namespacePattern = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
+
+// ProbeSummary describes the most recent one-shot sweep.
+type ProbeSummary struct {
+	CheckedAt time.Time      `json:"checked_at"`
+	Targets   []TargetHealth `json:"targets"`
+}
+
+type TargetHealth struct {
+	Plane     domain.Plane `json:"plane"`
+	TargetRef string       `json:"target_ref"`
+	Status    string       `json:"status"`
+	Symptoms  []string     `json:"symptoms,omitempty"`
+}
+
+func (c *ControlPlane) ProbeOnce(ctx context.Context) (ProbeSummary, error) {
+	return c.sweep(ctx, false)
+}
+
+func (c *ControlPlane) pollOnce(ctx context.Context) error {
+	_, err := c.sweep(ctx, true)
+	return err
+}
+
+func (c *ControlPlane) sweep(ctx context.Context, ingestFaults bool) (ProbeSummary, error) {
+	summary := ProbeSummary{CheckedAt: c.now().UTC(), Targets: []TargetHealth{}}
+	var failures []error
+	sample := func(req domain.ProbeRequest, target *TargetHealth) {
+		if ctx.Err() != nil {
+			target.Status = mergeHealth(target.Status, "unknown")
+			return
+		}
+		probeCtx, cancel := context.WithTimeout(ctx, probeTimeout)
+		result, err := c.adapter(req.Plane).Probe(probeCtx, req)
+		cancel()
+		status, symptoms := classifyProbe(req, result, err, c.diskWarn(req.TargetRef))
+		target.Status = mergeHealth(target.Status, status)
+		for _, symptom := range symptoms {
+			if !slices.Contains(target.Symptoms, symptom) {
+				target.Symptoms = append(target.Symptoms, symptom)
+			}
+		}
+		if !ingestFaults || status != "degraded" {
+			return
+		}
+		for _, symptom := range symptoms {
+			visible := symptom != "disk" && symptom != "tailscale-relay"
+			severity := "page"
+			if !visible {
+				severity = "warn"
+			}
+			sig := c.normalizeSignal(ingest.FromProbeSignal(domain.SignalEnvelope{
+				Plane: req.Plane, TargetRef: req.TargetRef, Namespace: req.Params["namespace"],
+				SymptomClass: symptom, Severity: severity, Firing: true, UserVisible: visible, ObservedAt: c.now().UTC(),
+			}))
+			unlock := c.lockTarget(sig.Plane, sig.TargetRef)
+			_, err := c.handleSignal(ctx, sig, &result)
+			unlock()
+			if err != nil {
+				failures = append(failures, err)
+			}
+		}
+	}
+	for _, h := range c.cfg.Hosts {
+		target := TargetHealth{Plane: domain.PlaneHost, TargetRef: h.Name, Status: "healthy"}
+		sample(domain.ProbeRequest{Plane: target.Plane, TargetRef: target.TargetRef, ProbeKind: "all", Risk: domain.RiskR0}, &target)
+		summary.Targets = append(summary.Targets, target)
+	}
+	for _, cluster := range c.cfg.Clusters {
+		target := TargetHealth{Plane: domain.PlaneK8s, TargetRef: cluster.Name, Status: "healthy"}
+		namespaces := cluster.Namespaces
+		if len(namespaces) == 0 {
+			namespaces = []string{""}
+		}
+		for _, ns := range namespaces {
+			sample(domain.ProbeRequest{
+				Plane: target.Plane, TargetRef: cluster.Name, ProbeKind: "k8s_pod", Risk: domain.RiskR0,
+				Params: namespaceParams(ns),
+			}, &target)
+		}
+		sample(domain.ProbeRequest{Plane: target.Plane, TargetRef: cluster.Name, ProbeKind: "k8s_node", Risk: domain.RiskR0}, &target)
+		summary.Targets = append(summary.Targets, target)
+	}
+	if ingestFaults {
+		_, _, err := c.FlushOutbox(ctx)
+		failures = append(failures, err)
+	}
+	return summary, errors.Join(append(failures, ctx.Err())...)
+}
+
+func mergeHealth(current, sample string) string {
+	if current == "degraded" || sample == "degraded" {
+		return "degraded"
+	}
+	if current == "unknown" || sample == "unknown" {
+		return "unknown"
+	}
+	return "healthy"
+}
+
+func (c *ControlPlane) normalizeSignal(sig domain.SignalEnvelope) domain.SignalEnvelope {
+	if !targetPattern.MatchString(sig.SymptomClass) {
+		// Normalize labels such as "SSH Tunnel Down" before retaining the class.
+		sig.SymptomClass = strings.Join(strings.Fields(sig.SymptomClass), "-")
+		if !targetPattern.MatchString(sig.SymptomClass) {
+			sig.SymptomClass = "unknown"
+		}
+	}
+	sig.SymptomClass = strings.ToLower(sig.SymptomClass)
+	if sig.Plane == domain.PlaneHost {
+		if h := c.hostConfig(sig.TargetRef); h != nil {
+			if !strings.HasPrefix(sig.TargetRef, "host:") || strings.HasPrefix(sig.TargetRef, "host:host/") {
+				sig.TargetRef = h.Name
+			}
+			sig.HostName = h.Name
+			if h.OS == "linux" && len(h.SystemdUnits) != 0 && len(h.TunnelPorts) != 0 &&
+				(strings.Contains(sig.SymptomClass, "systemd") || strings.Contains(sig.SymptomClass, "tunnel")) {
+				sig.SymptomClass, sig.Workload, sig.Namespace = "ssh-tunnel-service", "", ""
+				sig.TargetRef = h.Name
+			}
+		}
+	} else {
+		parts := strings.Split(strings.TrimPrefix(sig.TargetRef, "k8s:"), "/")
+		if len(parts) == 4 && strings.HasPrefix(sig.TargetRef, "k8s:") {
+			// Resource-qualified webhooks carry a namespace and name even when
+			// the optional explicit fields were omitted.
+			sig.Namespace, sig.Workload = parts[2], parts[3]
+		}
+	}
+	if !namespacePattern.MatchString(sig.Namespace) {
+		sig.Namespace = ""
+	}
+	if !targetPattern.MatchString(sig.Workload) {
+		sig.Workload = ""
+	}
+	return sig
+}
+
+func (c *ControlPlane) hostConfig(ref string) *domain.HostTargetCfg {
+	for i := range c.cfg.Hosts {
+		h := &c.cfg.Hosts[i]
+		if h.Name == ref || h.SSHHost == ref {
+			return h
+		}
+	}
+	kind, scoped, ok := strings.Cut(strings.TrimPrefix(ref, "host:"), "/")
+	if !ok || !strings.HasPrefix(ref, "host:") {
+		return nil
+	}
+	scope, name, ok := strings.Cut(scoped, "/")
+	if !ok {
+		return nil
+	}
+	scope, _ = url.PathUnescape(scope)
+	name, _ = url.PathUnescape(name)
+	for i := range c.cfg.Hosts {
+		h := &c.cfg.Hosts[i]
+		if kind == "host" && h.Name == name || scope == h.Role+"@"+h.Name || scope == h.Name {
+			return h
+		}
+	}
+	for i := range c.cfg.Hosts {
+		if h := &c.cfg.Hosts[i]; h.Role == scope {
+			return h
+		}
+	}
+	return nil
+}
+
+func (c *ControlPlane) diskWarn(ref string) float64 {
+	if h := c.hostConfig(ref); h != nil {
+		return h.DiskWarnPercent
+	}
+	return 90
+}
+
+func namespaceParams(namespace string) map[string]string {
+	if namespace == "" {
+		return nil
+	}
+	return map[string]string{"namespace": namespace}
+}
+
+func initialK8sProbes(inc domain.Incident, namespace string, facts []domain.EvidenceFact) []domain.ProbeRequest {
+	target := inc.PrimaryTargetRef
+	if inc.Plane != domain.PlaneK8s || namespace == "" ||
+		(strings.Contains(target, "/") && !strings.HasPrefix(target, "k8s:cluster/")) {
+		return nil
+	}
+
+	// The engine can lock to a namespace it observes in a validated pod identity.
+	validated, _ := diagnose.SanitizeFactsForAdvisor(facts, nil)
+	for _, fact := range validated {
+		identity, _ := fact.Value.(string)
+		if strings.HasPrefix(fact.Field, "k8s.pod.") && strings.HasPrefix(identity, namespace+"/") {
+			return nil
+		}
+	}
+
+	// The standalone event probe cannot produce pod facts without pod objects.
+	return []domain.ProbeRequest{{
+		Plane: inc.Plane, TargetRef: target, ProbeKind: "k8s_pod",
+		Risk: domain.RiskR0, Params: namespaceParams(namespace),
+	}}
+}
+
+func (c *ControlPlane) probeRequest(inc domain.Incident, j incidentJournal) domain.ProbeRequest {
+	req := domain.ProbeRequest{Plane: inc.Plane, TargetRef: inc.PrimaryTargetRef, Risk: domain.RiskR0}
+	if inc.Plane == domain.PlaneK8s {
+		req.ProbeKind = "k8s_pod"
+		req.Params = namespaceParams(j.namespace)
+		if strings.HasPrefix(req.TargetRef, "k8s:node/") || strings.Contains(j.symptom, "node") {
+			req.ProbeKind = "k8s_node"
+			req.Params = nil
+		}
+		return req
+	}
+	req.ProbeKind = "all"
+	if strings.HasPrefix(j.symptom, "disk") {
+		req.ProbeKind = "disk"
+	} else if strings.HasPrefix(j.symptom, "tailscale") {
+		req.ProbeKind = "tailscale"
+	} else if strings.HasPrefix(j.symptom, "container") || strings.HasPrefix(j.symptom, "docker") {
+		req.ProbeKind = "docker"
+	} else if strings.HasPrefix(j.symptom, "launchd") {
+		req.ProbeKind = "launchd"
+	} else if strings.HasPrefix(j.symptom, "gpu") {
+		req.ProbeKind = "gpu"
+	}
+	for _, kind := range []string{"systemd", "tunnel", "docker", "launchd"} {
+		if strings.HasPrefix(req.TargetRef, "host:"+kind+"/") {
+			req.ProbeKind = kind
+			break
+		}
+	}
+	return req
+}
+
+type recordingAdapter struct {
+	domain.TargetAdapter
+	store      *fsm.Store
+	incidentID string
+	refs       []string
+	err        error
+}
+
+func (a *recordingAdapter) Probe(ctx context.Context, req domain.ProbeRequest) (domain.ProbeResult, error) {
+	result, err := a.TargetAdapter.Probe(ctx, req)
+	return a.record(ctx, req, result), errors.Join(err, a.err)
+}
+
+func (a *recordingAdapter) record(ctx context.Context, req domain.ProbeRequest, result domain.ProbeResult) domain.ProbeResult {
+	result.Facts = slices.Clone(result.Facts)
+	if len(result.RawSnapshot) > 0 {
+		// Preserve partial evidence even if this probe's own time budget expired.
+		saveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		ref, _, err := a.store.PutSnapshot(saveCtx, a.incidentID, req.ProbeKind, result.RawSnapshot)
+		a.err = errors.Join(a.err, err)
+		if err == nil {
+			a.refs = append(a.refs, ref)
+			for i := range result.Facts {
+				result.Facts[i].SnapshotRef = ref
+			}
+		}
+	}
+	return normalizeFacts(req, result)
+}
+
+func normalizeFacts(req domain.ProbeRequest, result domain.ProbeResult) domain.ProbeResult {
+	parts := strings.Split(req.TargetRef, "/")
+	podTarget := strings.HasPrefix(req.TargetRef, "k8s:pod/") && len(parts) == 4
+	nodeTarget := strings.HasPrefix(req.TargetRef, "k8s:node/") && len(parts) == 3
+	facts := result.Facts[:0]
+	for _, f := range result.Facts {
+		if req.Plane == domain.PlaneK8s && f.Collector == "kubernetes_analyzer" {
+			identity, _ := f.Value.(string)
+			if podTarget && identity != parts[2]+"/"+parts[3] && !strings.HasPrefix(identity, parts[2]+"/"+parts[3]+"/") ||
+				nodeTarget && identity != parts[2] {
+				continue
+			}
+			// The analyzer reports matched object identities. Rules take
+			// typed predicates and do not require those strings.
+			switch f.Field {
+			case "k8s.pod.crash_loop_back_off":
+				f.Field, f.Value = "evidence.k8s.pod.crashLoop", true
+			case "k8s.pod.oom_killed":
+				f.Field, f.Value = "evidence.k8s.pod.oomKilled", true
+			case "k8s.node.not_ready":
+				f.Field, f.Value = "evidence.k8s.node.notReady", true
+			}
+		}
+		facts = append(facts, f)
+	}
+	// For collectors that return many sibling observations, do not let a
+	// subsequent healthy service/port hide a confirmed failed sibling.
+	slices.SortStableFunc(facts, func(a, b domain.EvidenceFact) int {
+		return diagnosisPriority(a) - diagnosisPriority(b)
+	})
+	result.Facts = facts
+	return result
+}
+
+func diagnosisPriority(f domain.EvidenceFact) int {
+	switch f.Field {
+	case "evidence.tunnel.portOpen", "evidence.tailscale.selfOnline":
+		if value, ok := f.Value.(bool); ok && !value {
+			return 1
+		}
+	case "evidence.systemd.unitState", "evidence.docker.state":
+		if value, ok := f.Value.(string); ok && value != "active" && value != "running" {
+			return 1
+		}
+	}
+	return 0
+}

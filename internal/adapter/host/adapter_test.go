@@ -1,0 +1,572 @@
+package host
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"reflect"
+	"slices"
+	"strconv"
+	"strings"
+	"testing"
+
+	"github.com/magele758/aegisfleet/internal/domain"
+)
+
+const (
+	linuxDestination = "aegis@linux.tailnet.ts.net"
+	macDestination   = "aegis@mac.tailnet.ts.net"
+	wslDestination   = "aegis@wsl.tailnet.ts.net"
+	failedUnitsCmd   = "systemctl list-units --state=failed --no-legend --no-pager --plain"
+	dockerListCmd    = "docker ps -a --format '{{.Names}}|{{.State}}'"
+	lsofListenCmd    = "lsof -nP -iTCP '-sTCP:LISTEN' -F n"
+	gpuQueryCmd      = "nvidia-smi '--query-gpu=name,memory.used,memory.total,utilization.gpu,temperature.gpu' '--format=csv,noheader,nounits'"
+	tailscaleCmd     = "tailscale status --json"
+)
+
+type fixtureCommand struct {
+	destination string
+	command     string
+}
+
+type commandFixture struct {
+	output string
+	err    error
+}
+
+type fixtureRunner struct {
+	fixtures     map[fixtureCommand]commandFixture
+	calls        []fixtureCommand
+	controlPaths []string
+}
+
+func (r *fixtureRunner) Run(_ context.Context, name string, args ...string) ([]byte, error) {
+	call := fixtureCommand{command: strings.Join(append([]string{name}, args...), " ")}
+	if name == "ssh" {
+		separator := slices.Index(args, "--")
+		if separator < 0 || len(args) != separator+3 || !strings.HasPrefix(args[separator+2], "LC_ALL=C ") {
+			r.calls = append(r.calls, call)
+			return nil, fmt.Errorf("unexpected SSH argument structure: %v", args)
+		}
+		call = fixtureCommand{args[separator+1], strings.TrimPrefix(args[separator+2], "LC_ALL=C ")}
+		r.calls = append(r.calls, call)
+
+		options := make(map[string]bool)
+		var controlPath string
+		for i := 0; i+1 < separator; i++ {
+			if args[i] == "-o" {
+				i++
+				options[args[i]] = true
+				if value, ok := strings.CutPrefix(args[i], "ControlPath="); ok {
+					controlPath = value
+				}
+			}
+		}
+		for _, option := range []string{"BatchMode=yes", "ConnectTimeout=5", "ControlMaster=auto", "ControlPersist=60s"} {
+			if !options[option] {
+				return nil, fmt.Errorf("missing SSH option %s", option)
+			}
+		}
+		if controlPath == "" {
+			return nil, errors.New("missing SSH ControlPath")
+		}
+		r.controlPaths = append(r.controlPaths, controlPath)
+	} else {
+		r.calls = append(r.calls, call)
+	}
+	fixture, ok := r.fixtures[call]
+	if !ok {
+		return nil, fmt.Errorf("unexpected command %q for %q", call.command, call.destination)
+	}
+	return []byte(fixture.output), fixture.err
+}
+
+func linuxHost() domain.HostTargetCfg {
+	return domain.HostTargetCfg{
+		Name: "linux", SSHHost: linuxDestination, Role: "tailscale-linux-nodes", OS: "linux",
+		SystemdUnits: []string{"aegis-tunnel@build.service"}, DockerNames: []string{"metrics"}, TunnelPorts: []int{8443, 443},
+	}
+}
+
+func macHost() domain.HostTargetCfg {
+	return domain.HostTargetCfg{
+		Name: "mac", SSHHost: macDestination, Role: "tailscale-mac-nodes", OS: "darwin",
+		TunnelPorts: []int{8443}, LaunchdLabels: []string{"com.aegis.agent"},
+	}
+}
+
+func wslHost() domain.HostTargetCfg {
+	return domain.HostTargetCfg{Name: "wsl", SSHHost: wslDestination, OS: "windows-wsl2", HasGPU: true}
+}
+
+func request(target, kind string, params map[string]string) domain.ProbeRequest {
+	return domain.ProbeRequest{
+		Plane: domain.PlaneHost, TargetRef: target, ProbeKind: kind, Risk: domain.RiskR0, Params: params,
+	}
+}
+
+func probe(t *testing.T, adapter *Adapter, req domain.ProbeRequest) domain.ProbeResult {
+	t.Helper()
+	result, err := adapter.Probe(t.Context(), req)
+	if err != nil {
+		t.Fatalf("Probe(%q) error: %v", req.ProbeKind, err)
+	}
+	return result
+}
+
+func assertFact(t *testing.T, result domain.ProbeResult, field string, want any, unavailable bool) domain.EvidenceFact {
+	t.Helper()
+	return assertFactTrust(t, result, field, want, unavailable, domain.TrustAuthenticatedProbe)
+}
+
+func assertFactTrust(t *testing.T, result domain.ProbeResult, field string, want any, unavailable bool, trust domain.SourceTrust) domain.EvidenceFact {
+	t.Helper()
+	for _, fact := range result.Facts {
+		if fact.Field != field {
+			continue
+		}
+		if !reflect.DeepEqual(fact.Value, want) || fact.Unavailable != unavailable {
+			t.Errorf("%s = %#v (unavailable %t), want %#v (unavailable %t)", field, fact.Value, fact.Unavailable, want, unavailable)
+		}
+		if fact.SourceTrust != trust || fact.ObservedAt.IsZero() || fact.TargetRef == "" {
+			t.Errorf("%s provenance = %#v, want trust %q and observation metadata", field, fact, trust)
+		}
+		return fact
+	}
+	t.Fatalf("missing %s in %#v", field, result.Facts)
+	return domain.EvidenceFact{}
+}
+
+const (
+	linuxDisk      = "Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/sda1 100 79 21 79% /\n"
+	linuxInodes    = "Filesystem Inodes IUsed IFree IUse% Mounted on\n/dev/sda1 1000 903 97 90% /\n"
+	linuxListeners = "State Recv-Q Send-Q Local Address:Port Peer Address:Port Process\nLISTEN 0 128 127.0.0.1:8443 0.0.0.0:*\nLISTEN 0 128 [::]:18443 [::]:*\n"
+)
+
+func TestAdapterRejectsNonR0BeforeLookup(t *testing.T) {
+	for _, risk := range []domain.RiskTier{"", domain.RiskR1, domain.RiskR2, domain.RiskR3, "Unknown"} {
+		t.Run(fmt.Sprintf("risk_%s", risk), func(t *testing.T) {
+			runner := &fixtureRunner{}
+			adapter := NewAdapter([]domain.HostTargetCfg{linuxHost()}, runner)
+			req := request("unknown-target", "unknown-kind", nil)
+			req.Risk = risk
+			result, err := adapter.Probe(t.Context(), req)
+			if err == nil || !strings.Contains(err.Error(), "R0") {
+				t.Fatalf("Probe() error = %v, want R0 guard before lookup or dispatch", err)
+			}
+			if len(runner.calls) != 0 || len(result.Facts) != 0 || len(result.RawSnapshot) != 0 {
+				t.Fatalf("rejected request produced calls %#v or evidence %#v", runner.calls, result)
+			}
+		})
+	}
+}
+
+func TestAdapterRejectsInvalidProbeParametersBeforeExecution(t *testing.T) {
+	for _, tc := range []struct {
+		name, target, kind, key, value string
+		inConfig                       bool
+	}{
+		{"shell_separator", "linux", "systemd", "unit", "aegis-tunnel@build.service;other", true},
+		{"empty_unit", "linux", "systemd", "unit", "", true},
+		{"unregistered_unit", "linux", "systemd", "unit", "other.service", false},
+		{"container_whitespace", "linux", "docker", "container", "metrics\nother", true},
+		{"container_glob", "linux", "docker", "container", "metrics*", true},
+		{"unregistered_container", "linux", "docker", "container", "other", false},
+		{"port_zero", "linux", "tunnel", "port", "0", true},
+		{"port_overflow", "linux", "tunnel", "port", "65536", true},
+		{"port_extra_tokens", "linux", "tunnel", "port", "8443 443", false},
+		{"unregistered_port", "linux", "tunnel", "port", "22", false},
+		{"launchd_namespace", "mac", "launchd", "label", "system/com.aegis.agent", true},
+		{"unregistered_label", "mac", "launchd", "label", "com.other", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			runner := &fixtureRunner{}
+			linux, mac := linuxHost(), macHost()
+			if tc.inConfig {
+				switch tc.kind {
+				case "systemd":
+					linux.SystemdUnits = append(linux.SystemdUnits, tc.value)
+				case "docker":
+					linux.DockerNames = append(linux.DockerNames, tc.value)
+				case "tunnel":
+					port, err := strconv.Atoi(tc.value)
+					if err != nil {
+						t.Fatal(err)
+					}
+					linux.TunnelPorts = append(linux.TunnelPorts, port)
+				case "launchd":
+					mac.LaunchdLabels = append(mac.LaunchdLabels, tc.value)
+				}
+			}
+			adapter := NewAdapter([]domain.HostTargetCfg{linux, mac}, runner)
+			if _, err := adapter.Probe(t.Context(), request(tc.target, tc.kind, map[string]string{tc.key: tc.value})); err == nil {
+				t.Fatal("invalid probe parameters accepted")
+			}
+			if len(runner.calls) != 0 {
+				t.Fatalf("invalid parameters reached command runner: %#v", runner.calls)
+			}
+		})
+	}
+}
+
+func TestLinuxProbes(t *testing.T) {
+	const unit = "aegis-tunnel@build.service"
+	runner := &fixtureRunner{fixtures: map[fixtureCommand]commandFixture{
+		{linuxDestination, "df -P /"}:                                          {output: linuxDisk},
+		{linuxDestination, "df -Pi /"}:                                         {output: linuxInodes},
+		{linuxDestination, "systemctl show --property=ActiveState -- " + unit}: {output: "ActiveState=active\n"},
+		{linuxDestination, failedUnitsCmd}:                                     {output: "a.service loaded failed failed A\nb.service loaded failed failed B\n"},
+		{linuxDestination, dockerListCmd}:                                      {output: "metrics-backup|exited\nmetrics|running\n"},
+		{linuxDestination, "ss -tln"}:                                          {output: linuxListeners},
+	}}
+	adapter := NewAdapter([]domain.HostTargetCfg{linuxHost()}, runner)
+	if got := adapter.Plane(); got != domain.PlaneHost {
+		t.Errorf("Plane() = %s, want %s", got, domain.PlaneHost)
+	}
+
+	disk := probe(t, adapter, request("linux", "disk", nil))
+	assertFact(t, disk, "evidence.disk.usedPercent", 79, false)
+	assertFact(t, disk, "evidence.disk.inodeUsedPercent", 90, false)
+	if !strings.Contains(string(disk.RawSnapshot), linuxDisk) || !strings.Contains(string(disk.RawSnapshot), linuxInodes) || disk.Truncated {
+		t.Errorf("unexpected disk snapshot: %#v", disk)
+	}
+
+	systemd := probe(t, adapter, request("linux", "systemd", map[string]string{"unit": unit}))
+	state := assertFact(t, systemd, "evidence.systemd.unitState", "active", false)
+	if expected := "host:systemd/tailscale-linux-nodes/" + unit; state.TargetRef != expected {
+		t.Errorf("unit state ref = %q, want %q", state.TargetRef, expected)
+	}
+	assertFact(t, systemd, "evidence.systemd.failedCount", 2, false)
+
+	docker := probe(t, adapter, request("linux", "docker", map[string]string{"container": "metrics"}))
+	assertFact(t, docker, "evidence.docker.state", "running", false)
+
+	openPort := probe(t, adapter, request("linux", "tunnel", map[string]string{"port": "8443"}))
+	assertFact(t, openPort, "evidence.tunnel.portOpen", true, false)
+	closedPort := probe(t, adapter, request("linux", "tunnel", map[string]string{"port": "443"}))
+	assertFact(t, closedPort, "evidence.tunnel.portOpen", false, false)
+
+	for _, path := range runner.controlPaths[1:] {
+		if path != runner.controlPaths[0] {
+			t.Fatalf("SSH observations for the same host use different ControlPaths: %v", runner.controlPaths)
+		}
+	}
+}
+
+func TestBracketedIPv6SSHDestination(t *testing.T) {
+	host := linuxHost()
+	host.SSHHost = "reader@[fd7a:115c:a1e0::1]"
+	runner := &fixtureRunner{fixtures: map[fixtureCommand]commandFixture{
+		{"reader@fd7a:115c:a1e0::1", dockerListCmd}: {output: "metrics|running\n"},
+	}}
+	adapter := NewAdapter([]domain.HostTargetCfg{host}, runner)
+	result := probe(t, adapter, request("linux", "docker", map[string]string{"container": "metrics"}))
+	assertFact(t, result, "evidence.docker.state", "running", false)
+}
+
+func TestDarwinProbes(t *testing.T) {
+	runner := &fixtureRunner{fixtures: map[fixtureCommand]commandFixture{
+		{macDestination, "df -P /"}:                                {output: "Filesystem 512-blocks Used Available Capacity Mounted on\n/dev/disk3s1s1 100 79 21 79% /\n"},
+		{macDestination, "df -Pi /"}:                               {output: "Filesystem 512-blocks Used Available Capacity iused ifree %iused Mounted on\n/dev/disk3s1s1 100 79 21 79% 30 70 30% /\n"},
+		{macDestination, lsofListenCmd}:                            {output: "p123\nPTCP\nn*:8443\n"},
+		{macDestination, "launchctl print system/com.aegis.agent"}: {output: "system/com.aegis.agent = {\n\tstate = running\n}\n"},
+	}}
+	adapter := NewAdapter([]domain.HostTargetCfg{macHost()}, runner)
+	disk := probe(t, adapter, request("mac", "disk", nil))
+	assertFact(t, disk, "evidence.disk.usedPercent", 79, false)
+	assertFact(t, disk, "evidence.disk.inodeUsedPercent", 30, false)
+
+	tunnel := probe(t, adapter, request("mac", "tunnel", map[string]string{"port": "8443"}))
+	assertFact(t, tunnel, "evidence.tunnel.portOpen", true, false)
+
+	launchd := probe(t, adapter, request("mac", "launchd", map[string]string{"label": "com.aegis.agent"}))
+	assertFact(t, launchd, "evidence.launchd.state", "running", false)
+}
+
+func TestDarwinTunnelFallsBackToFullListenerTable(t *testing.T) {
+	const table = "Active Internet connections (including servers)\n" +
+		"Proto Recv-Q Send-Q Local Address Foreign Address (state)\n" +
+		"tcp46 0 0 *.8443 *.* LISTEN\n" +
+		"tcp4 0 0 127.0.0.1.443 127.0.0.1.45166 ESTABLISHED\n"
+	host := macHost()
+	host.TunnelPorts = []int{8443, 443}
+	runner := &fixtureRunner{fixtures: map[fixtureCommand]commandFixture{
+		{macDestination, lsofListenCmd}:        {output: "p123\nPTCP\nn*:18443\n"},
+		{macDestination, "netstat -an -p tcp"}: {output: table},
+	}}
+	adapter := NewAdapter([]domain.HostTargetCfg{host}, runner)
+	result := probe(t, adapter, request("mac", "tunnel", nil))
+	byRef := make(map[string]domain.EvidenceFact)
+	for _, fact := range result.Facts {
+		if fact.Field == "evidence.tunnel.portOpen" {
+			byRef[fact.TargetRef] = fact
+		}
+	}
+	for ref, want := range map[string]bool{
+		"host:tunnel/tailscale-mac-nodes/8443": true,
+		"host:tunnel/tailscale-mac-nodes/443":  false,
+	} {
+		fact, ok := byRef[ref]
+		if !ok || fact.Unavailable || fact.Value != want {
+			t.Errorf("listener at %q = %#v, want available %t", ref, fact, want)
+		}
+	}
+}
+
+func TestUnrecognizedServiceStatesAreUntrusted(t *testing.T) {
+	const unrecognized = "active with operator instructions"
+	for _, tc := range []struct {
+		host     domain.HostTargetCfg
+		kind     string
+		field    string
+		fixtures map[fixtureCommand]commandFixture
+	}{
+		{
+			linuxHost(), "systemd", "evidence.systemd.unitState",
+			map[fixtureCommand]commandFixture{
+				{linuxDestination, "systemctl show --property=ActiveState -- aegis-tunnel@build.service"}: {output: "ActiveState=" + unrecognized + "\n"},
+				{linuxDestination, failedUnitsCmd}: {},
+			},
+		},
+		{
+			macHost(), "launchd", "evidence.launchd.state",
+			map[fixtureCommand]commandFixture{
+				{macDestination, "launchctl print system/com.aegis.agent"}: {output: "system/com.aegis.agent = {\n\tstate = " + unrecognized + "\n}\n"},
+			},
+		},
+	} {
+		t.Run(tc.kind, func(t *testing.T) {
+			adapter := NewAdapter([]domain.HostTargetCfg{tc.host}, &fixtureRunner{fixtures: tc.fixtures})
+			result, err := adapter.Probe(t.Context(), request(tc.host.Name, tc.kind, nil))
+			if err == nil || strings.Contains(err.Error(), unrecognized) {
+				t.Fatalf("Probe() error = %v, want generic unrecognized-state error", err)
+			}
+			assertFactTrust(t, result, tc.field, unrecognized, false, domain.TrustUntrustedText)
+			if !strings.Contains(string(result.RawSnapshot), unrecognized) {
+				t.Errorf("unrecognized state missing from raw snapshot: %q", result.RawSnapshot)
+			}
+			if tc.kind == "systemd" {
+				assertFact(t, result, "evidence.systemd.failedCount", 0, false)
+			}
+		})
+	}
+}
+
+func TestUnrecognizedDockerStateStaysInSnapshot(t *testing.T) {
+	for _, state := range []string{"running with operator instructions", "missing"} {
+		t.Run(state, func(t *testing.T) {
+			output := "metrics|" + state + "\n"
+			runner := &fixtureRunner{fixtures: map[fixtureCommand]commandFixture{
+				{linuxDestination, dockerListCmd}: {output: output},
+			}}
+			adapter := NewAdapter([]domain.HostTargetCfg{linuxHost()}, runner)
+			result, err := adapter.Probe(t.Context(), request("linux", "docker", nil))
+			if err == nil || len(result.Facts) != 0 || string(result.RawSnapshot) != output {
+				t.Fatalf("Probe() = %#v, %v, want raw-only invalid container state", result, err)
+			}
+		})
+	}
+}
+
+func TestWSL2GPUReportsUnavailableIndependentlyOfZero(t *testing.T) {
+	runner := &fixtureRunner{fixtures: map[fixtureCommand]commandFixture{
+		{wslDestination, gpuQueryCmd}: {output: "NVIDIA RTX 4090, 0, 24564, [N/A], [Not Supported]\n"},
+	}}
+	adapter := NewAdapter([]domain.HostTargetCfg{wslHost()}, runner)
+	gpu := probe(t, adapter, request("wsl", "gpu", nil))
+	assertFactTrust(t, gpu, "evidence.gpu.name", "NVIDIA RTX 4090", false, domain.TrustUntrustedText)
+	assertFact(t, gpu, "evidence.gpu.memoryUsedMiB", int64(0), false)
+	assertFact(t, gpu, "evidence.gpu.memoryTotalMiB", int64(24564), false)
+	assertFact(t, gpu, "evidence.gpu.utilizationPercent", nil, true)
+	assertFact(t, gpu, "evidence.gpu.temperatureCelsius", nil, true)
+}
+
+func TestGPUProbeOnHostWithoutGPU(t *testing.T) {
+	runner := &fixtureRunner{}
+	adapter := NewAdapter([]domain.HostTargetCfg{linuxHost()}, runner)
+	result := probe(t, adapter, request("linux", "gpu", nil))
+	for _, field := range []string{"name", "memoryUsedMiB", "memoryTotalMiB", "utilizationPercent", "temperatureCelsius"} {
+		assertFact(t, result, "evidence.gpu."+field, nil, true)
+	}
+	if len(runner.calls) != 0 {
+		t.Fatalf("GPU probe on host without GPU ran commands: %#v", runner.calls)
+	}
+}
+
+func TestTailscalePath(t *testing.T) {
+	for _, tc := range []struct {
+		name, fields string
+		want         any
+		online       bool
+		unavailable  bool
+	}{
+		{"derp", `"Online":true,"Active":true,"Relay":"sin"`, "derp", true, false},
+		{"direct", `"Online":true,"Active":true,"Relay":"sin","CurAddr":"198.51.100.2:41641"`, "direct", true, false},
+		{"offline", `"Online":false,"Relay":"sin"`, "offline", false, false},
+		{"idle", `"Online":true,"Active":false,"Relay":"sin"`, nil, true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			runner := &fixtureRunner{fixtures: map[fixtureCommand]commandFixture{
+				{"", tailscaleCmd}: {output: `{"Self":{"HostName":"hub","Online":true},"Peer":{"nodekey:peer":{"HostName":"linux","DNSName":"linux.tailnet.ts.net.",` + tc.fields + `}}}`},
+			}}
+			adapter := NewAdapter([]domain.HostTargetCfg{linuxHost()}, runner)
+			status := probe(t, adapter, request("linux", "tailscale", nil))
+			assertFact(t, status, "evidence.tailscale.path", tc.want, tc.unavailable)
+			assertFact(t, status, "evidence.tailscale.selfOnline", tc.online, false)
+			if !reflect.DeepEqual(runner.calls, []fixtureCommand{{"", tailscaleCmd}}) {
+				t.Fatalf("Tailscale path used unexpected commands: %#v", runner.calls)
+			}
+		})
+	}
+}
+
+func TestRawSnapshotTruncationDoesNotCutParsedEvidence(t *testing.T) {
+	const limit = 16 * 1024
+	prefix := `{"Padding":"`
+	suffix := `","Peer":{"nodekey:peer":{"DNSName":"linux.tailnet.ts.net.","Online":true,"Active":true,"Relay":"sin"}}}`
+	for _, tc := range []struct {
+		name      string
+		size      int
+		truncated bool
+	}{
+		{"exact_limit", limit, false},
+		{"above_limit", limit + 4096, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			output := prefix + strings.Repeat("x", tc.size-len(prefix)-len(suffix)) + suffix
+			runner := &fixtureRunner{fixtures: map[fixtureCommand]commandFixture{
+				{"", tailscaleCmd}: {output: output},
+			}}
+			adapter := NewAdapter([]domain.HostTargetCfg{linuxHost()}, runner)
+			status := probe(t, adapter, request("linux", "tailscale", nil))
+			if status.Truncated != tc.truncated || string(status.RawSnapshot) != output[:limit] {
+				t.Fatalf("snapshot len = %d, truncated = %t, want matching %d-byte prefix and truncated = %t", len(status.RawSnapshot), status.Truncated, limit, tc.truncated)
+			}
+			assertFact(t, status, "evidence.tailscale.path", "derp", false)
+		})
+	}
+}
+
+func TestAllKeepsOtherEvidenceWhenACollectorFails(t *testing.T) {
+	const unit = "aegis-tunnel@build.service"
+	host := linuxHost()
+	host.DockerNames = []string{"metrics", "metrics-backup"}
+	host.TunnelPorts = []int{8443}
+	dockerErr := errors.New("docker unavailable")
+	runner := &fixtureRunner{fixtures: map[fixtureCommand]commandFixture{
+		{linuxDestination, "df -P /"}:                                          {output: linuxDisk},
+		{linuxDestination, "df -Pi /"}:                                         {output: linuxInodes},
+		{linuxDestination, "systemctl show --property=ActiveState -- " + unit}: {output: "ActiveState=failed\n"},
+		{linuxDestination, failedUnitsCmd}:                                     {output: unit + " loaded failed failed A\n"},
+		{linuxDestination, dockerListCmd}:                                      {err: dockerErr},
+		{linuxDestination, "ss -tln"}:                                          {output: linuxListeners},
+		{"", tailscaleCmd}:                                                     {output: `{"Peer":{"nodekey:peer":{"DNSName":"linux.tailnet.ts.net.","Online":true,"Active":true,"Relay":"sin"}}}`},
+	}}
+	adapter := NewAdapter([]domain.HostTargetCfg{host}, runner)
+	result, err := adapter.Probe(t.Context(), request("linux", "all", nil))
+	if !errors.Is(err, dockerErr) {
+		t.Fatalf("all error = %v, want wrapped docker failure", err)
+	}
+	assertFact(t, result, "evidence.disk.usedPercent", 79, false)
+	assertFact(t, result, "evidence.disk.inodeUsedPercent", 90, false)
+	assertFact(t, result, "evidence.systemd.unitState", "failed", false)
+	assertFact(t, result, "evidence.systemd.failedCount", 1, false)
+	assertFact(t, result, "evidence.tunnel.portOpen", true, false)
+	assertFact(t, result, "evidence.tailscale.path", "derp", false)
+	calls := make(map[fixtureCommand]int)
+	for _, call := range runner.calls {
+		calls[call]++
+	}
+	for command := range runner.fixtures {
+		if calls[command] != 1 {
+			t.Errorf("all called %#v %d times, want 1", command, calls[command])
+		}
+		delete(calls, command)
+	}
+	if len(calls) > 0 {
+		t.Errorf("all issued unexpected commands: %#v", calls)
+	}
+}
+
+func TestDiscoverRetainsRegisteredResourcesAndReachability(t *testing.T) {
+	const (
+		linuxRef  = "host:host/tailscale-linux-nodes/linux"
+		macRef    = "host:host/tailscale-mac-nodes/mac"
+		unitRef   = "host:systemd/tailscale-linux-nodes/aegis-tunnel@build.service"
+		dockerRef = "host:docker/tailscale-linux-nodes/metrics"
+		tunnelRef = "host:tunnel/tailscale-linux-nodes/8443"
+		macJobRef = "host:launchd/tailscale-mac-nodes/com.aegis.agent"
+	)
+	runner := &fixtureRunner{fixtures: map[fixtureCommand]commandFixture{
+		{linuxDestination, "true"}: {},
+		{macDestination, "true"}:   {err: errors.New("connection timed out")},
+		{linuxDestination, "systemctl show --property=ActiveState -- aegis-tunnel@build.service"}: {output: "ActiveState=active\n"},
+		{linuxDestination, failedUnitsCmd}: {output: ""},
+	}}
+	adapter := NewAdapter([]domain.HostTargetCfg{linuxHost(), macHost()}, runner)
+	graph, err := adapter.Discover(t.Context())
+	if err != nil {
+		t.Fatalf("Discover() error: %v", err)
+	}
+	if want := []fixtureCommand{{linuxDestination, "true"}, {macDestination, "true"}}; len(runner.calls) != len(want) || !slices.Contains(runner.calls, want[0]) || !slices.Contains(runner.calls, want[1]) {
+		t.Fatalf("Discover() command calls = %#v, want %#v", runner.calls, want)
+	}
+	nodes := make(map[string]domain.ResourceNode, len(graph.Nodes))
+	for _, node := range graph.Nodes {
+		if _, duplicate := nodes[node.Ref]; duplicate {
+			t.Errorf("duplicate discovered node ref %q", node.Ref)
+		}
+		if node.Plane != domain.PlaneHost {
+			t.Errorf("node %q plane = %q, want %q", node.Ref, node.Plane, domain.PlaneHost)
+		}
+		nodes[node.Ref] = node
+	}
+	for ref, kind := range map[string]string{
+		linuxRef: "tailscale_device", macRef: "tailscale_device", unitRef: "systemd_unit", dockerRef: "docker_container", tunnelRef: "ssh_tunnel", macJobRef: "launchd_job",
+	} {
+		if got := nodes[ref].Kind; got != kind {
+			t.Errorf("node %q kind = %q, want %q", ref, got, kind)
+		}
+	}
+	if nodes[linuxRef].Labels["reachable"] != "true" || nodes[macRef].Labels["reachable"] != "false" {
+		t.Errorf("incorrect host reachability labels: linux = %#v, mac = %#v", nodes[linuxRef].Labels, nodes[macRef].Labels)
+	}
+	for _, expected := range []domain.ResourceEdge{
+		{Src: linuxRef, Dst: unitRef, Rel: "runs_on"},
+		{Src: linuxRef, Dst: dockerRef, Rel: "runs_on"},
+		{Src: linuxRef, Dst: tunnelRef, Rel: "tunnels_to"},
+	} {
+		if !slices.Contains(graph.Edges, expected) {
+			t.Errorf("missing discovered edge %#v", expected)
+		}
+	}
+
+	result := probe(t, adapter, request(unitRef, "systemd", nil))
+	state := assertFact(t, result, "evidence.systemd.unitState", "active", false)
+	if state.TargetRef != unitRef {
+		t.Errorf("probe of discovered ref %q returned unit state for %q", unitRef, state.TargetRef)
+	}
+}
+
+func TestFailedObservationDoesNotPublishFalseHealthFacts(t *testing.T) {
+	runner := &fixtureRunner{fixtures: map[fixtureCommand]commandFixture{
+		{linuxDestination, "ss -tln"}:     {err: errors.New("ss unavailable")},
+		{linuxDestination, lsofListenCmd}: {err: errors.New("lsof unavailable")},
+		{"", tailscaleCmd}:                {output: `{"Peer":{"nodekey:other":{"DNSName":"other.tailnet.ts.net.","Online":false}}}`},
+	}}
+	adapter := NewAdapter([]domain.HostTargetCfg{linuxHost()}, runner)
+	for _, req := range []domain.ProbeRequest{
+		request("linux", "tunnel", map[string]string{"port": "8443"}),
+		request("linux", "tailscale", nil),
+	} {
+		result, err := adapter.Probe(t.Context(), req)
+		if err == nil {
+			t.Errorf("%s returned no error for a failed observation", req.ProbeKind)
+		}
+		for _, fact := range result.Facts {
+			if !fact.Unavailable {
+				t.Errorf("%s published an available fact after a failed observation: %#v", req.ProbeKind, fact)
+			}
+		}
+	}
+}

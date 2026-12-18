@@ -1,0 +1,84 @@
+# AegisFleet Phase 0 示例配置。字段名与 internal/domain/config.go 的 YAML tag 一致。
+# 复制到目标机 /etc/aegisfleet/config.yaml 后再替换占位符。
+# 仓库内禁止写入真实 tailnet 地址、公司域名或 Webhook Token。
+# 仅对下面两个变量做 envsubst（其余尖括号占位符手工替换）：
+#   envsubst '${AEGIS_WEBHOOK_TOKEN} ${AEGIS_SNITCH_URL}'
+# 飞书 URL 不写进本文件，只通过环境变量名 AEGIS_FEISHU_WEBHOOK 注入进程。
+
+hub_id: hub-primary
+# 只绑定本机回环或 tailnet 地址，禁止 0.0.0.0。
+listen_addr: "<hub-tailscale-ip>:8787"
+db_path: /var/lib/aegisfleet/aegisfleet.db
+policy_path: /etc/aegisfleet/baseline.cedar
+autonomy_ceiling: L1
+poll_interval_sec: 60
+webhook_token: "${AEGIS_WEBHOOK_TOKEN}"
+
+hosts:
+  - name: hub-primary
+    ssh_host: "<hub-tailscale-ip>"
+    role: control-plane-hub
+    os: linux
+    has_gpu: false
+    systemd_units:
+      - aegisfleet.service
+    docker_names:
+      - beszel-hub
+      - uptime-kuma
+    disk_warn_percent: 90
+
+  - name: linux-node-a
+    ssh_host: "<linux-node-tailscale-name>"
+    role: tailscale-linux-nodes
+    os: linux
+    has_gpu: false
+    systemd_units:
+      - example-app.service
+    docker_names:
+      - example-app
+    tunnel_ports:
+      - 22
+    disk_warn_percent: 90
+
+  - name: win-gpu-node-a
+    ssh_host: "<win-gpu-node-tailscale-name>"
+    role: tailscale-win-gpu-nodes
+    os: windows-wsl2
+    has_gpu: true
+    systemd_units: []
+    docker_names: []
+    disk_warn_percent: 90
+
+  - name: mac-node-a
+    ssh_host: "<mac-node-tailscale-name>"
+    role: tailscale-mac-nodes
+    os: darwin
+    has_gpu: false
+    launchd_labels:
+      - com.example.agent
+    disk_warn_percent: 90
+
+clusters:
+  - name: cluster-readonly
+    kubeconfig: /etc/aegisfleet/kube/readonly.kubeconfig
+    context: "<kube-context>"
+    namespaces:
+      - default
+
+# enabled: false 时诊断走零 Token 确定性规则预检，不调用模型。
+advisor:
+  enabled: false
+  endpoint: ""
+  model: ""
+  api_key_env: AEGIS_ADVISOR_API_KEY
+  timeout_sec: 30
+
+dispatch:
+  feishu_webhook_env: AEGIS_FEISHU_WEBHOOK
+  plannotator_dir: /var/lib/aegisfleet/plannotator
+  plannotator_endpoint: ""
+
+watchdog:
+  # 故障域外的 Dead Man's Snitch。真实 URL 只放在目标机环境变量 AEGIS_SNITCH_URL。
+  snitch_url: "${AEGIS_SNITCH_URL}"
+  interval_sec: 60

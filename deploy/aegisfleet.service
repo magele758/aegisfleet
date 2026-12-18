@@ -1,0 +1,24 @@
+[Unit]
+Description=AegisFleet control plane (Phase 0)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=aegisfleet
+Group=aegisfleet
+Environment=HOME=/var/lib/aegisfleet
+EnvironmentFile=/etc/aegisfleet/env
+WorkingDirectory=/var/lib/aegisfleet
+ExecStart=/usr/local/bin/aegisfleet serve --config /etc/aegisfleet/config.yaml
+Restart=always
+RestartSec=5
+UMask=0077
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=/var/lib/aegisfleet
+
+[Install]
+WantedBy=multi-user.target
