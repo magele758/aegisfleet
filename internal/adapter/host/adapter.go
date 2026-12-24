@@ -13,7 +13,10 @@ import (
 	"github.com/magele758/aegisfleet/internal/domain"
 )
 
-const maxSnapshotBytes = 16 * 1024
+const (
+	maxSnapshotBytes    = 16 * 1024
+	windowsProbeTimeout = 25 * time.Second
+)
 
 var (
 	resourceName = regexp.MustCompile(`^[a-zA-Z0-9_.@-]+$`)
@@ -59,7 +62,30 @@ func (a *Adapter) Probe(ctx context.Context, req domain.ProbeRequest) (domain.Pr
 	if err != nil {
 		return domain.ProbeResult{}, err
 	}
+	if h.isWindows() {
+		for i, step := range steps {
+			if step.kind == "tailscale" {
+				continue
+			}
+			cfg, err := newWindowsProbeConfig(h.cfg, step)
+			if err != nil {
+				return domain.ProbeResult{}, fmt.Errorf("%s probe: %w", step.kind, err)
+			}
+			steps[i].windows = &cfg
+		}
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, windowsProbeTimeout)
+		defer cancel()
+	}
 	s := a.session(ctx, h)
+	s.stopOnSSHFailure = req.ProbeKind == "all"
+	if selected.kind == "" {
+		if authenticatedFactValue("evidence.os", h.cfg.OS, false) {
+			s.fact("evidence.os", h.cfg.OS, false)
+		} else {
+			s.fact("evidence.os", nil, true)
+		}
+	}
 	var failures []error
 	for _, step := range steps {
 		if err := ctx.Err(); err != nil {
@@ -70,12 +96,20 @@ func (a *Adapter) Probe(ctx context.Context, req domain.ProbeRequest) (domain.Pr
 			failures = append(failures, fmt.Errorf("%s probe: %w", step.kind, err))
 		}
 	}
+	if req.ProbeKind == "all" && !h.isWindows() && s.sshAttempted {
+		if !s.sshReachable && s.sshIncomplete {
+			s.fact("evidence.ssh.reachable", nil, true)
+		} else {
+			s.fact("evidence.ssh.reachable", s.sshReachable, false)
+		}
+	}
 	return s.result, errors.Join(failures...)
 }
 
 type probeStep struct {
-	kind  string
-	names []string
+	kind    string
+	names   []string
+	windows *windowsProbeConfig
 }
 
 func (h *configuredHost) plan(req domain.ProbeRequest, selected registeredResource) ([]probeStep, error) {
@@ -86,7 +120,14 @@ func (h *configuredHost) plan(req domain.ProbeRequest, selected registeredResour
 	if len(req.Params) != 0 || selected.kind != "" {
 		return nil, fmt.Errorf("all probe requires a host target and no parameters")
 	}
-	kinds := []string{"disk"}
+	if h.isWindows() {
+		steps := []probeStep{{kind: "win_batch"}}
+		if h.windowsTailscaleConfigured() {
+			steps = append([]probeStep{{kind: "tailscale"}}, steps...)
+		}
+		return steps, nil
+	}
+	kinds := []string{"tailscale", "disk"}
 	if h.isLinux() {
 		kinds = append(kinds, "systemd")
 	}
@@ -98,7 +139,6 @@ func (h *configuredHost) plan(req domain.ProbeRequest, selected registeredResour
 	if h.cfg.HasGPU {
 		kinds = append(kinds, "gpu")
 	}
-	kinds = append(kinds, "tailscale")
 	var steps []probeStep
 	for _, kind := range kinds {
 		step, err := h.planStep(kind, nil, registeredResource{})
@@ -129,9 +169,24 @@ func (h *configuredHost) planStep(kind string, params map[string]string, selecte
 		}
 		param = "label"
 	case "docker":
+		if h.isWindows() {
+			return step, fmt.Errorf("docker probe is unsupported on %q", h.cfg.OS)
+		}
 		param = "container"
 	case "tunnel":
 		param = "port"
+	case "win_service", "win_nic", "wsl", "win_proxy", "win_update", "win_eventlog":
+		if !h.isWindows() {
+			return step, fmt.Errorf("%s probe is unsupported on %q", kind, h.cfg.OS)
+		}
+		switch kind {
+		case "win_service":
+			param = "service"
+		case "win_nic":
+			param = "adapter"
+		case "wsl":
+			param = "distro"
+		}
 	default:
 		return step, fmt.Errorf("unknown host probe kind %q", kind)
 	}
@@ -145,6 +200,10 @@ func (h *configuredHost) planStep(kind string, params map[string]string, selecte
 	}
 	name := selected.name
 	if input, ok := params[param]; ok {
+		if kind == "win_nic" && h.cfg.Windows != nil && h.cfg.Windows.NICPower != nil &&
+			input != "" && input == h.cfg.Windows.NICPower.AdapterPattern {
+			input = "nic"
+		}
 		value, err := checkedResourceName(kind, input)
 		if err != nil {
 			return step, err
@@ -163,13 +222,22 @@ func (h *configuredHost) planStep(kind string, params map[string]string, selecte
 		}
 		step.names = append(step.names, registered)
 	}
-	if len(step.names) == 0 && (name != "" || kind != "systemd") {
+	if len(step.names) == 0 && (name != "" || kind == "docker" || kind == "tunnel") {
 		return step, fmt.Errorf("no matching registered %s resource on host %q", kind, h.cfg.Name)
 	}
 	return step, nil
 }
 
 func checkedResourceName(kind, value string) (string, error) {
+	switch kind {
+	case "win_service", "win_proxy", "wsl":
+		return checkedWindowsName(kind, value)
+	case "win_nic":
+		if value != "nic" {
+			return "", fmt.Errorf("invalid Windows NIC resource %q", value)
+		}
+		return value, nil
+	}
 	if kind == "tunnel" {
 		port, err := strconv.ParseUint(value, 10, 16)
 		if err != nil || port == 0 || !portNumber.MatchString(value) {
@@ -184,11 +252,16 @@ func checkedResourceName(kind, value string) (string, error) {
 }
 
 type probeSession struct {
-	ctx    context.Context
-	target domain.HostTargetCfg
-	host   *configuredHost
-	runner CmdRunner
-	result domain.ProbeResult
+	ctx              context.Context
+	target           domain.HostTargetCfg
+	host             *configuredHost
+	runner           CmdRunner
+	result           domain.ProbeResult
+	sshAttempted     bool
+	sshReachable     bool
+	sshIncomplete    bool
+	stopOnSSHFailure bool
+	sshTransportErr  error
 }
 
 func (a *Adapter) session(ctx context.Context, h *configuredHost) *probeSession {
@@ -199,6 +272,9 @@ func (a *Adapter) session(ctx context.Context, h *configuredHost) *probeSession 
 }
 
 func (s *probeSession) run(step probeStep) error {
+	if step.windows != nil {
+		return s.windows(step.kind, *step.windows)
+	}
 	switch step.kind {
 	case "disk":
 		return s.disk()
@@ -260,6 +336,17 @@ func authenticatedFactValue(field string, value any, unavailable bool) bool {
 		return true
 	case string:
 		switch field {
+		case "evidence.os":
+			return v == "linux" || v == "darwin" || v == "windows-wsl2" || v == "windows"
+		case "evidence.winservice.state":
+			switch v {
+			case "running", "stopped", "start_pending", "stop_pending", "paused", "missing":
+				return true
+			}
+		case "evidence.winservice.startType":
+			return v == "auto" || v == "manual" || v == "disabled" || v == "unknown"
+		case "evidence.wsl.distroState":
+			return v == "running" || v == "stopped" || v == "installing" || v == "missing"
 		case "evidence.systemd.unitState":
 			switch v {
 			case "active", "inactive", "failed", "activating", "deactivating", "reloading", "unknown":

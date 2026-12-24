@@ -37,6 +37,7 @@ const (
 	maxAdvisorResponseBytes = 1 << 20
 	maxStructuredStringRune = 64
 	maxIdentifierLen        = 128
+	maxHostTargetRefLen     = 1024 // host:<kind>/<scope>/<path-escaped Windows service or NIC name>
 	maxK8sDNSLabelRune      = 63
 	maxK8sDNSSubdomainRune  = 253
 	maxK8sScopedRefRune     = maxK8sDNSLabelRune + 1 + maxK8sDNSSubdomainRune // 317
@@ -162,7 +163,10 @@ func buildRegisteredFactSchemas() map[string]factFieldSchema {
 
 	systemdStateSchema := enumSchema(true, "active", "inactive", "failed", "activating", "deactivating", "reloading", "unknown")
 	unitNameSchema := patternSchema(reUnitName, maxStructuredStringRune)
-	unitKindSchema := enumSchema(true, "systemd", "docker", "launchd", "process")
+	unitKindSchema := enumSchema(true, "systemd", "docker", "launchd", "process", "windows_service")
+	winServiceStateSchema := enumSchema(true, "running", "stopped", "start_pending", "stop_pending", "paused", "missing")
+	winServiceStartTypeSchema := enumSchema(true, "auto", "manual", "disabled", "unknown")
+	wslDistroStateSchema := enumSchema(true, "running", "stopped", "installing", "missing")
 	unitDesiredSchema := enumSchema(true, "active", "inactive", "running", "stopped")
 	unitStateSchema := enumSchema(true,
 		"active", "inactive", "failed", "activating", "deactivating", "reloading", "unknown",
@@ -348,6 +352,39 @@ func buildRegisteredFactSchemas() map[string]factFieldSchema {
 		"gpu.processAllowlisted":              boolean,
 		"evidence.wsl.memoryBytes":            num,
 		"wsl.memoryBytes":                     num,
+
+		// Native Windows R0 telemetry: strictly typed scalars only (no free text, no nested objects).
+		"evidence.ssh.reachable":                       boolean,
+		"evidence.tailscale.remoteHealthWarnCount":     num,
+		"evidence.winservice.state":                    winServiceStateSchema,
+		"evidence.winservice.startType":                winServiceStartTypeSchema,
+		"evidence.winservice.startTypeMatch":           boolean,
+		"evidence.winservice.expectedRunning":          boolean,
+		"evidence.winservice.critical":                 boolean,
+		"evidence.winupdate.auOptions":                 num,
+		"evidence.winupdate.auPolicyMatch":             boolean,
+		"evidence.winupdate.noAutoRebootLoggedOn":      boolean,
+		"evidence.winupdate.orchestratorRebootEnabled": boolean,
+		"evidence.winupdate.rebootPending":             boolean,
+		"evidence.winupdate.rebootPendingReasonsCount": num,
+		"evidence.proxy.portOpen":                      boolean,
+		"evidence.proxy.processRunning":                boolean,
+		"evidence.proxy.runningAsService":              boolean,
+		"evidence.proxy.sessionId":                     num,
+		"evidence.proxy.tunActive":                     boolean,
+		"evidence.proxy.tailnetRouteHijacked":          boolean,
+		"evidence.winnic.linkUp":                       boolean,
+		"evidence.winnic.linkSpeedMbps":                num,
+		"evidence.winnic.eeeEnabled":                   boolean,
+		"evidence.winnic.pnpPowerSavingEnabled":        boolean,
+		"evidence.winnic.policyCompliant":              boolean,
+		"evidence.winevent.plannedRebootCount":         num,
+		"evidence.winevent.wuRebootDetected":           boolean,
+		"evidence.winevent.unexpectedShutdownCount":    num,
+		"evidence.winevent.nicResetCount":              num,
+		"evidence.winevent.lastEventId":                num,
+		"evidence.wsl.distroState":                     wslDistroStateSchema,
+		"evidence.wsl.memoryExceeded":                  boolean,
 
 		// Kubernetes analyzer facts (adapter/k8s/adapter.go) + normalized/Stage 0 facts.
 		"namespace":                           k8sNamespaceSchema,
@@ -554,7 +591,7 @@ func isSafeTargetRefMetadata(s string) bool {
 	if strings.TrimSpace(s) != s {
 		return false
 	}
-	if len(s) <= maxIdentifierLen {
+	if len(s) <= maxIdentifierLen || (strings.HasPrefix(s, "host:") && len(s) <= maxHostTargetRefLen) {
 		return hasOnlySafeTargetRefChars(s)
 	}
 	// Allow valid Kubernetes scoped/container/canonical TargetRefs whose DNS subdomain names

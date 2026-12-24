@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"sort"
 	"strings"
 	"time"
 
@@ -96,14 +97,15 @@ func (d *FeishuDispatcher) Send(ctx context.Context, card domain.IncidentCard) e
 		Msg  string `json:"msg"`
 	}
 	if err := json.Unmarshal(body, &parsed); err != nil {
-		return fmt.Errorf("%w: feishu webhook %s: decode response: %s", ErrDeliveryAmbiguous, redactWebhook(webhook), err)
+		return fmt.Errorf("%w: feishu webhook %s: decode response: %s", ErrDeliveryAmbiguous, redactWebhook(webhook), sanitizeNetErr(err, webhook))
 	}
 	code, msg, ok := 0, parsed.Msg, parsed.Code != nil
 	if ok {
 		code = *parsed.Code
 	}
 	if !ok || code != 0 {
-		d.logf("feishu dispatch rejected webhook=%s code=%d msg=%s", redactWebhook(webhook), code, oneLine(msg, 120))
+		sanitizedMsg := oneLine(sanitizeNetErr(errors.New(msg), webhook), 120)
+		d.logf("feishu dispatch rejected webhook=%s code=%d msg=%s", redactWebhook(webhook), code, sanitizedMsg)
 		if !ok {
 			return fmt.Errorf("%w: feishu webhook %s: missing code", ErrDeliveryAmbiguous, redactWebhook(webhook))
 		}
@@ -173,23 +175,25 @@ func BuildFeishuPayload(card domain.IncidentCard) ([]byte, error) {
 	return buf, nil
 }
 
+// mdDiv strips backticks: custom-bot lark_md renders them literally, and card
+// fields such as summaries or hypotheses may carry them.
 func mdDiv(content string) map[string]any {
 	return map[string]any{
 		"tag": "div",
 		"text": map[string]any{
 			"tag":     "lark_md",
-			"content": content,
+			"content": strings.ReplaceAll(content, "`", ""),
 		},
 	}
 }
 
 func feishuOverview(card domain.IncidentCard) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "**状态** `%s`\n", card.State)
-	fmt.Fprintf(&b, "**目标** `%s`（%s）\n", card.TargetRef, card.Plane)
+	fmt.Fprintf(&b, "**状态** %s\n", card.State)
+	fmt.Fprintf(&b, "**目标** %s（%s）\n", card.TargetRef, card.Plane)
 	fmt.Fprintf(&b, "**触发** %s\n", inlineOrDash(card.Trigger))
 	fmt.Fprintf(&b, "**摘要** %s\n", inlineOrDash(card.Summary))
-	fmt.Fprintf(&b, "**建议** `%s` / `%s` / `%s`", card.Autonomy, card.Risk, card.DispatchTarget)
+	fmt.Fprintf(&b, "**建议** %s / %s / %s", card.Autonomy, card.Risk, card.DispatchTarget)
 	if card.AbstainReason != "" {
 		fmt.Fprintf(&b, "\n**弃权** %s", card.AbstainReason)
 	}
@@ -229,20 +233,21 @@ func feishuEvidence(card domain.IncidentCard) string {
 		if i > 0 {
 			b.WriteByte('\n')
 		}
-		fmt.Fprintf(&b, "- `%s`", ref)
+		fmt.Fprintf(&b, "- %s", ref)
 	}
 	return b.String()
 }
 
 func feishuCLI(card domain.IncidentCard) string {
 	var b strings.Builder
-	b.WriteString("**CLI**\n")
+	// The label carries the lowercase custom-bot keyword on every card.
+	b.WriteString("**aegisfleet CLI**\n")
 	cmds := cliCommands(card)
 	for i, cmd := range cmds {
 		if i > 0 {
 			b.WriteByte('\n')
 		}
-		fmt.Fprintf(&b, "`%s`", cmd)
+		b.WriteString(cmd)
 	}
 	return b.String()
 }
@@ -350,6 +355,11 @@ func redactWebhook(raw string) string {
 	return scheme + "://" + u.Host + "/***"
 }
 
+type redactRule struct {
+	old  string
+	repl string
+}
+
 func sanitizeNetErr(err error, rawURL string) string {
 	if err == nil {
 		return ""
@@ -358,8 +368,117 @@ func sanitizeNetErr(err error, rawURL string) string {
 	if rawURL != "" {
 		msg = strings.ReplaceAll(msg, rawURL, redactWebhook(rawURL))
 	}
-	if u, parseErr := url.Parse(rawURL); parseErr == nil && u.Path != "" && u.Path != "/" {
-		msg = strings.ReplaceAll(msg, u.Path, "/***")
+
+	var rules []redactRule
+	seen := make(map[string]struct{})
+	addRule := func(old, repl string) {
+		if old == "" {
+			return
+		}
+		if _, ok := seen[old]; ok {
+			return
+		}
+		seen[old] = struct{}{}
+		rules = append(rules, redactRule{old: old, repl: repl})
+	}
+	addSecret := func(s string) {
+		if len(s) >= 8 {
+			addRule(s, "***")
+		}
+	}
+	addSecretVariants := func(v string) {
+		if len(v) < 8 {
+			return
+		}
+		addRule(v, "***")
+		addRule(url.QueryEscape(v), "***")
+		addRule(url.PathEscape(v), "***")
+	}
+
+	var queryVals url.Values
+	rawQuery := ""
+	if u, parseErr := url.Parse(rawURL); parseErr == nil {
+		for _, p := range []string{
+			u.Path,
+			u.EscapedPath(),
+			strings.TrimRight(u.Path, "/"),
+			strings.TrimRight(u.EscapedPath(), "/"),
+		} {
+			if p != "" && p != "/" {
+				addRule(p, "/***")
+			}
+		}
+		for _, seg := range []string{lastPathSegment(u.Path), lastPathSegment(u.EscapedPath())} {
+			addSecret(seg)
+		}
+		rawQuery = u.RawQuery
+		if rawQuery != "" {
+			queryVals = u.Query()
+		}
+		if u.User != nil {
+			if pwd, ok := u.User.Password(); ok {
+				addSecretVariants(pwd)
+			}
+		}
+	} else if idx := strings.IndexByte(rawURL, '?'); idx >= 0 {
+		q := rawURL[idx+1:]
+		if frag := strings.IndexByte(q, '#'); frag >= 0 {
+			q = q[:frag]
+		}
+		rawQuery = q
+		if rawQuery != "" {
+			queryVals, _ = url.ParseQuery(rawQuery)
+		}
+	}
+
+	if rawQuery != "" {
+		addRule("?"+rawQuery, "")
+		addSecret(rawQuery)
+		for _, values := range queryVals {
+			for _, v := range values {
+				addSecretVariants(v)
+			}
+		}
+		for _, part := range strings.FieldsFunc(rawQuery, func(r rune) bool { return r == '&' || r == ';' }) {
+			if _, rawVal, hasEq := strings.Cut(part, "="); hasEq {
+				if rawVal != "" {
+					if len(part) >= 8 {
+						addRule("&"+part, "***")
+						addRule(part, "***")
+					}
+					addSecret(rawVal)
+					if unescaped, unescErr := url.QueryUnescape(rawVal); unescErr == nil {
+						addSecretVariants(unescaped)
+					}
+				}
+			} else {
+				addSecret(part)
+				if unescaped, unescErr := url.QueryUnescape(part); unescErr == nil {
+					addSecretVariants(unescaped)
+				}
+			}
+		}
+	}
+
+	sort.Slice(rules, func(i, j int) bool {
+		if len(rules[i].old) != len(rules[j].old) {
+			return len(rules[i].old) > len(rules[j].old)
+		}
+		return rules[i].old < rules[j].old
+	})
+	for _, r := range rules {
+		msg = strings.ReplaceAll(msg, r.old, r.repl)
 	}
 	return msg
+}
+
+func lastPathSegment(p string) string {
+	trimmed := strings.TrimRight(p, "/")
+	if trimmed == "" {
+		return ""
+	}
+	if idx := strings.LastIndexByte(trimmed, '/'); idx >= 0 {
+		return trimmed[idx+1:]
+	}
+	return trimmed
 }

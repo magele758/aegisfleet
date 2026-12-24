@@ -200,6 +200,14 @@ func hasSystemdWorkload(workload string) bool {
 
 func symptomFamily(signal domain.SignalEnvelope) string {
 	s := normalized(signal.SymptomClass)
+	// Non-paging drift and warning symptoms must keep their own dedup key so
+	// they cannot flap-suppress a later paging failure on the same host.
+	switch s {
+	case "win-service-config-drift", "win-service-warn", "win-proxy-session-drift",
+		"win-update-policy-drift", "win-reboot-pending", "win-nic-power-drift",
+		"win-planned-reboot", "win-nic-reset", "wsl-memory-high":
+		return s
+	}
 	// Notification summaries often mention a host before describing its state.
 	// Remove that prefix before matching state words (e.g. a host named "active").
 	lower := strings.Join([]string{

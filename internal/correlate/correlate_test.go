@@ -256,3 +256,49 @@ func TestDecideIsThreadSafe(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestWindowsDriftWarningsKeepDistinctDedupKeys(t *testing.T) {
+	c := NewCorrelator(domain.DefaultRuntimeDefaults())
+	at := time.Unix(900, 0)
+	mk := func(symptom string) domain.SignalEnvelope {
+		s := signal(at, "win-gpu-node-4090", symptom)
+		s.HostName = "win-gpu-node-4090"
+		s.Labels["os"] = "windows"
+		s.Labels["role"] = "tailscale-win-gpu-nodes"
+		return s
+	}
+	nonPaging := []string{
+		"win-service-config-drift",
+		"win-service-warn",
+		"win-proxy-session-drift",
+		"win-update-policy-drift",
+		"win-reboot-pending",
+		"win-nic-power-drift",
+		"win-planned-reboot",
+		"win-nic-reset",
+		"wsl-memory-high",
+	}
+	seen := make(map[string]string, len(nonPaging))
+	for _, symptom := range nonPaging {
+		s := mk(symptom)
+		if got := symptomFamily(s); got != symptom {
+			t.Fatalf("symptomFamily(%q) = %q, want %q", symptom, got, symptom)
+		}
+		d := c.Decide(s)
+		if prev, dup := seen[d.DedupKey]; dup {
+			t.Fatalf("non-paging symptoms %q and %q share DedupKey %q", prev, symptom, d.DedupKey)
+		}
+		seen[d.DedupKey] = symptom
+	}
+	svcDrift := c.Decide(mk("win-service-config-drift"))
+	svcWarn := c.Decide(mk("win-service-warn"))
+	svcFail := c.Decide(mk("win-service-failure"))
+	if svcDrift.DedupKey == svcFail.DedupKey || svcWarn.DedupKey == svcFail.DedupKey {
+		t.Fatalf("service drift/warn collided with win-service-failure: drift=%q warn=%q fail=%q", svcDrift.DedupKey, svcWarn.DedupKey, svcFail.DedupKey)
+	}
+	wslMem := c.Decide(mk("wsl-memory-high"))
+	wslFail := c.Decide(mk("wsl-failure"))
+	if wslMem.DedupKey == wslFail.DedupKey {
+		t.Fatalf("wsl-memory-high collided with wsl-failure: %q", wslMem.DedupKey)
+	}
+}

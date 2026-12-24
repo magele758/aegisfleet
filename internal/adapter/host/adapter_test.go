@@ -2,13 +2,18 @@ package host
 
 import (
 	"context"
+	"encoding/base64"
+	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"os/exec"
 	"reflect"
 	"slices"
 	"strconv"
 	"strings"
 	"testing"
+	"unicode/utf16"
 
 	"github.com/magele758/aegisfleet/internal/domain"
 )
@@ -22,6 +27,8 @@ const (
 	lsofListenCmd    = "lsof -nP -iTCP '-sTCP:LISTEN' -F n"
 	gpuQueryCmd      = "nvidia-smi '--query-gpu=name,memory.used,memory.total,utilization.gpu,temperature.gpu' '--format=csv,noheader,nounits'"
 	tailscaleCmd     = "tailscale status --json"
+	winBatchCmd      = "PowerShell batch"
+	winHandshakeCmd  = "Write-Output OK"
 )
 
 type fixtureCommand struct {
@@ -34,35 +41,55 @@ type commandFixture struct {
 	err    error
 }
 
+type powershellCall struct {
+	shell  string
+	script string
+}
+
 type fixtureRunner struct {
-	fixtures     map[fixtureCommand]commandFixture
-	calls        []fixtureCommand
-	controlPaths []string
+	fixtures        map[fixtureCommand]commandFixture
+	sshPorts        map[string]int
+	invocations     int
+	calls           []fixtureCommand
+	controlPaths    []string
+	powershellCalls []powershellCall
 }
 
 func (r *fixtureRunner) Run(_ context.Context, name string, args ...string) ([]byte, error) {
+	r.invocations++
 	call := fixtureCommand{command: strings.Join(append([]string{name}, args...), " ")}
 	if name == "ssh" {
 		separator := slices.Index(args, "--")
-		if separator < 0 || len(args) != separator+3 || !strings.HasPrefix(args[separator+2], "LC_ALL=C ") {
+		if separator < 0 || separator%2 != 0 || len(args) != separator+3 {
 			r.calls = append(r.calls, call)
 			return nil, fmt.Errorf("unexpected SSH argument structure: %v", args)
 		}
-		call = fixtureCommand{args[separator+1], strings.TrimPrefix(args[separator+2], "LC_ALL=C ")}
-		r.calls = append(r.calls, call)
 
+		destination := args[separator+1]
 		options := make(map[string]bool)
 		var controlPath string
-		for i := 0; i+1 < separator; i++ {
-			if args[i] == "-o" {
-				i++
-				options[args[i]] = true
-				if value, ok := strings.CutPrefix(args[i], "ControlPath="); ok {
+		port := 0
+		for i := 0; i < separator; i += 2 {
+			switch args[i] {
+			case "-o":
+				options[args[i+1]] = true
+				if value, ok := strings.CutPrefix(args[i+1], "ControlPath="); ok {
 					controlPath = value
 				}
+			case "-p":
+				value, err := strconv.Atoi(args[i+1])
+				if err != nil || port != 0 || value < 1 || value > 65535 {
+					return nil, fmt.Errorf("invalid SSH port option: %q", args[i+1])
+				}
+				port = value
+			default:
+				return nil, fmt.Errorf("unexpected SSH option %q", args[i])
 			}
 		}
-		for _, option := range []string{"BatchMode=yes", "ConnectTimeout=5", "ControlMaster=auto", "ControlPersist=60s"} {
+		if want := r.sshPorts[destination]; port != want {
+			return nil, fmt.Errorf("SSH port = %d, want %d", port, want)
+		}
+		for _, option := range []string{"BatchMode=yes", "ConnectTimeout=5", "ControlMaster=auto", "ControlPersist=60s", "ServerAliveInterval=5", "ServerAliveCountMax=2"} {
 			if !options[option] {
 				return nil, fmt.Errorf("missing SSH option %s", option)
 			}
@@ -71,14 +98,63 @@ func (r *fixtureRunner) Run(_ context.Context, name string, args ...string) ([]b
 			return nil, errors.New("missing SSH ControlPath")
 		}
 		r.controlPaths = append(r.controlPaths, controlPath)
-	} else {
-		r.calls = append(r.calls, call)
+		remote := args[separator+2]
+		command, posix := strings.CutPrefix(remote, "LC_ALL=C ")
+		if !posix {
+			shell, script, err := decodePowerShellCommand(remote)
+			if err != nil {
+				return nil, err
+			}
+			script, err = powershellBody(script)
+			if err != nil {
+				return nil, err
+			}
+			r.powershellCalls = append(r.powershellCalls, powershellCall{shell, script})
+			command = winBatchCmd
+			if strings.TrimSpace(script) == winHandshakeCmd {
+				command = winHandshakeCmd
+			}
+		}
+		call = fixtureCommand{destination, command}
 	}
+	r.calls = append(r.calls, call)
 	fixture, ok := r.fixtures[call]
 	if !ok {
 		return nil, fmt.Errorf("unexpected command %q for %q", call.command, call.destination)
 	}
 	return []byte(fixture.output), fixture.err
+}
+
+func decodePowerShellCommand(command string) (shell, script string, err error) {
+	args := strings.Fields(command)
+	options := []string{"-NoProfile", "-NonInteractive", "-OutputFormat", "Text", "-EncodedCommand"}
+	if len(args) != len(options)+2 || (args[0] != "powershell" && args[0] != "pwsh") || !slices.Equal(args[1:len(args)-1], options) {
+		return "", "", errors.New("unexpected SSH PowerShell arguments")
+	}
+	script, err = decodePowerShellPayload(args[len(args)-1])
+	return args[0], script, err
+}
+
+func decodePowerShellPayload(payload string) (string, error) {
+	encoded, err := base64.StdEncoding.DecodeString(payload)
+	if err != nil || len(encoded)%2 != 0 {
+		return "", errors.New("invalid PowerShell UTF-16LE Base64 payload")
+	}
+	units := make([]uint16, len(encoded)/2)
+	for i := range units {
+		units[i] = binary.LittleEndian.Uint16(encoded[2*i:])
+	}
+	return string(utf16.Decode(units)), nil
+}
+
+const powershellPrelude = "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); $ProgressPreference='SilentlyContinue'; $ErrorActionPreference='Stop';"
+
+func powershellBody(script string) (string, error) {
+	body, ok := strings.CutPrefix(script, powershellPrelude)
+	if !ok {
+		return "", errors.New("missing PowerShell UTF-8 output or error-handling prelude")
+	}
+	return body, nil
 }
 
 func linuxHost() domain.HostTargetCfg {
@@ -154,7 +230,7 @@ func TestAdapterRejectsNonR0BeforeLookup(t *testing.T) {
 			if err == nil || !strings.Contains(err.Error(), "R0") {
 				t.Fatalf("Probe() error = %v, want R0 guard before lookup or dispatch", err)
 			}
-			if len(runner.calls) != 0 || len(result.Facts) != 0 || len(result.RawSnapshot) != 0 {
+			if runner.invocations != 0 || len(result.Facts) != 0 || len(result.RawSnapshot) != 0 {
 				t.Fatalf("rejected request produced calls %#v or evidence %#v", runner.calls, result)
 			}
 		})
@@ -202,7 +278,7 @@ func TestAdapterRejectsInvalidProbeParametersBeforeExecution(t *testing.T) {
 			if _, err := adapter.Probe(t.Context(), request(tc.target, tc.kind, map[string]string{tc.key: tc.value})); err == nil {
 				t.Fatal("invalid probe parameters accepted")
 			}
-			if len(runner.calls) != 0 {
+			if runner.invocations != 0 {
 				t.Fatalf("invalid parameters reached command runner: %#v", runner.calls)
 			}
 		})
@@ -255,10 +331,14 @@ func TestLinuxProbes(t *testing.T) {
 
 func TestBracketedIPv6SSHDestination(t *testing.T) {
 	host := linuxHost()
-	host.SSHHost = "reader@[fd7a:115c:a1e0::1]"
-	runner := &fixtureRunner{fixtures: map[fixtureCommand]commandFixture{
-		{"reader@fd7a:115c:a1e0::1", dockerListCmd}: {output: "metrics|running\n"},
-	}}
+	host.SSHHost = "reader@[2001:db8::1]"
+	host.SSHPort = 2222
+	runner := &fixtureRunner{
+		sshPorts: map[string]int{"reader@2001:db8::1": host.SSHPort},
+		fixtures: map[fixtureCommand]commandFixture{
+			{"reader@2001:db8::1", dockerListCmd}: {output: "metrics|running\n"},
+		},
+	}
 	adapter := NewAdapter([]domain.HostTargetCfg{host}, runner)
 	result := probe(t, adapter, request("linux", "docker", map[string]string{"container": "metrics"}))
 	assertFact(t, result, "evidence.docker.state", "running", false)
@@ -361,9 +441,10 @@ func TestUnrecognizedDockerStateStaysInSnapshot(t *testing.T) {
 			}}
 			adapter := NewAdapter([]domain.HostTargetCfg{linuxHost()}, runner)
 			result, err := adapter.Probe(t.Context(), request("linux", "docker", nil))
-			if err == nil || len(result.Facts) != 0 || string(result.RawSnapshot) != output {
+			if err == nil || len(result.Facts) != 1 || string(result.RawSnapshot) != output {
 				t.Fatalf("Probe() = %#v, %v, want raw-only invalid container state", result, err)
 			}
+			assertFact(t, result, "evidence.os", "linux", false)
 		})
 	}
 }
@@ -420,10 +501,115 @@ func TestTailscalePath(t *testing.T) {
 	}
 }
 
+func TestTailscaleSnapshotIncludesOnlyMatchedNode(t *testing.T) {
+	host := linuxHost()
+	host.TailscaleNode = "observer.tailnet.ts.net"
+	peers := map[string]any{
+		"explicit": map[string]any{
+			"HostName": "observer", "DNSName": "observer.tailnet.ts.net.",
+			"Online": true, "Active": true, "Relay": "sin", "PeerRelay": "", "CurAddr": "",
+		},
+		"ssh-destination": map[string]any{
+			"DNSName": "linux.tailnet.ts.net.", "Online": false,
+		},
+	}
+	for i := range 100 {
+		peers[fmt.Sprintf("peer-%d", i)] = map[string]any{
+			"HostName": "unrelated-" + strings.Repeat("x", 300),
+			"Online":   true,
+		}
+	}
+	output, err := json.Marshal(map[string]any{"Peer": peers})
+	if err != nil || len(output) < 30*1024 {
+		t.Fatalf("large Tailscale fixture = %d bytes, error %v", len(output), err)
+	}
+	runner := &fixtureRunner{fixtures: map[fixtureCommand]commandFixture{
+		{"", tailscaleCmd}: {output: string(output)},
+	}}
+	adapter := NewAdapter([]domain.HostTargetCfg{host}, runner)
+	status := probe(t, adapter, request(host.Name, "tailscale", nil))
+	assertFact(t, status, "evidence.tailscale.selfOnline", true, false)
+	assertFact(t, status, "evidence.tailscale.path", "derp", false)
+	if status.Truncated || len(status.RawSnapshot) >= 1024 {
+		t.Fatalf("Tailscale snapshot len = %d, truncated = %t", len(status.RawSnapshot), status.Truncated)
+	}
+	var summary map[string]any
+	if err := json.Unmarshal(status.RawSnapshot, &summary); err != nil {
+		t.Fatalf("decode matched-node summary: %v", err)
+	}
+	want := map[string]any{
+		"host_name": "observer", "dns_name": "observer.tailnet.ts.net.", "online": true,
+		"active": true, "path": "derp", "relay": "sin", "peer_relay": "",
+	}
+	if !reflect.DeepEqual(summary, want) {
+		t.Errorf("Tailscale snapshot = %#v, want %#v", summary, want)
+	}
+}
+
+func TestTailscaleFallsBackFromExplicitNodeToSSHThenName(t *testing.T) {
+	const output = `{"Peer":{"ssh":{"DNSName":"linux.tailnet.ts.net.","Online":true},"name":{"HostName":"linux-name","Online":false}}}`
+	host := linuxHost()
+	host.Name = "linux-name"
+	host.SSHHost = linuxDestination
+	host.TailscaleNode = "absent.tailnet.ts.net"
+	runner := &fixtureRunner{fixtures: map[fixtureCommand]commandFixture{
+		{"", tailscaleCmd}: {output: output},
+	}}
+	status := probe(t, NewAdapter([]domain.HostTargetCfg{host}, runner), request(host.Name, "tailscale", nil))
+	assertFact(t, status, "evidence.tailscale.selfOnline", true, false)
+
+	host.SSHHost = "linux-alias"
+	host.TailscaleNode = ""
+	runner = &fixtureRunner{fixtures: map[fixtureCommand]commandFixture{
+		{"", tailscaleCmd}: {output: output},
+	}}
+	status = probe(t, NewAdapter([]domain.HostTargetCfg{host}, runner), request(host.Name, "tailscale", nil))
+	assertFact(t, status, "evidence.tailscale.selfOnline", false, false)
+}
+
+func TestTailscaleAbsentIPOrFQDNDoesNotMatchPeerByName(t *testing.T) {
+	const output = `{"Peer":{"other":{"HostName":"linux-name","DNSName":"other.tailnet.ts.net.","TailscaleIPs":["100.64.0.8"],"Online":true}}}`
+	for _, destination := range []string{"100.64.0.9", "missing.tailnet.ts.net", "aegis@missing.tailnet.ts.net"} {
+		t.Run(destination, func(t *testing.T) {
+			host := linuxHost()
+			host.Name = "linux-name"
+			host.SSHHost = destination
+			runner := &fixtureRunner{fixtures: map[fixtureCommand]commandFixture{
+				{"", tailscaleCmd}: {output: output},
+			}}
+			result, err := NewAdapter([]domain.HostTargetCfg{host}, runner).Probe(t.Context(), request(host.Name, "tailscale", nil))
+			if err == nil {
+				t.Fatal("Probe() succeeded, want absent Tailscale node")
+			}
+			assertNoAvailableTailscaleFacts(t, result)
+		})
+	}
+
+	host := linuxHost()
+	host.Name = "linux-name"
+	host.SSHHost = linuxDestination
+	host.TailscaleNode = "absent.tailnet.ts.net"
+	runner := &fixtureRunner{fixtures: map[fixtureCommand]commandFixture{
+		{"", tailscaleCmd}: {output: output},
+	}}
+	result, err := NewAdapter([]domain.HostTargetCfg{host}, runner).Probe(t.Context(), request(host.Name, "tailscale", nil))
+	if err == nil {
+		t.Fatal("Probe() succeeded, want configured Tailscale node to stay unmatched")
+	}
+	assertNoAvailableTailscaleFacts(t, result)
+}
+
+func assertNoAvailableTailscaleFacts(t *testing.T, result domain.ProbeResult) {
+	t.Helper()
+	for _, fact := range result.Facts {
+		if strings.HasPrefix(fact.Field, "evidence.tailscale.") && !fact.Unavailable {
+			t.Errorf("absent IP/FQDN attached another peer: %#v", fact)
+		}
+	}
+}
+
 func TestRawSnapshotTruncationDoesNotCutParsedEvidence(t *testing.T) {
 	const limit = 16 * 1024
-	prefix := `{"Padding":"`
-	suffix := `","Peer":{"nodekey:peer":{"DNSName":"linux.tailnet.ts.net.","Online":true,"Active":true,"Relay":"sin"}}}`
 	for _, tc := range []struct {
 		name      string
 		size      int
@@ -433,16 +619,19 @@ func TestRawSnapshotTruncationDoesNotCutParsedEvidence(t *testing.T) {
 		{"above_limit", limit + 4096, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			output := prefix + strings.Repeat("x", tc.size-len(prefix)-len(suffix)) + suffix
+			used := strings.Repeat("x", tc.size-len(linuxDisk)-len(linuxInodes)-1) + "\n" + linuxDisk
+			raw := used + linuxInodes
 			runner := &fixtureRunner{fixtures: map[fixtureCommand]commandFixture{
-				{"", tailscaleCmd}: {output: output},
+				{linuxDestination, "df -P /"}:  {output: used},
+				{linuxDestination, "df -Pi /"}: {output: linuxInodes},
 			}}
 			adapter := NewAdapter([]domain.HostTargetCfg{linuxHost()}, runner)
-			status := probe(t, adapter, request("linux", "tailscale", nil))
-			if status.Truncated != tc.truncated || string(status.RawSnapshot) != output[:limit] {
+			status := probe(t, adapter, request("linux", "disk", nil))
+			if status.Truncated != tc.truncated || string(status.RawSnapshot) != raw[:limit] {
 				t.Fatalf("snapshot len = %d, truncated = %t, want matching %d-byte prefix and truncated = %t", len(status.RawSnapshot), status.Truncated, limit, tc.truncated)
 			}
-			assertFact(t, status, "evidence.tailscale.path", "derp", false)
+			assertFact(t, status, "evidence.disk.usedPercent", 79, false)
+			assertFact(t, status, "evidence.disk.inodeUsedPercent", 90, false)
 		})
 	}
 }
@@ -473,6 +662,11 @@ func TestAllKeepsOtherEvidenceWhenACollectorFails(t *testing.T) {
 	assertFact(t, result, "evidence.systemd.failedCount", 1, false)
 	assertFact(t, result, "evidence.tunnel.portOpen", true, false)
 	assertFact(t, result, "evidence.tailscale.path", "derp", false)
+	assertFact(t, result, "evidence.os", "linux", false)
+	assertFact(t, result, "evidence.ssh.reachable", true, false)
+	if len(runner.calls) == 0 || runner.calls[0] != (fixtureCommand{"", tailscaleCmd}) {
+		t.Fatalf("all must start with local Tailscale status: %#v", runner.calls)
+	}
 	calls := make(map[fixtureCommand]int)
 	for _, call := range runner.calls {
 		calls[call]++
@@ -485,6 +679,97 @@ func TestAllKeepsOtherEvidenceWhenACollectorFails(t *testing.T) {
 	}
 	if len(calls) > 0 {
 		t.Errorf("all issued unexpected commands: %#v", calls)
+	}
+}
+
+func TestAllReportsUnreachableSSHAlongsideOnlineTailscale(t *testing.T) {
+	const sshDestination = "aegis@ssh-node.example.invalid"
+	host := domain.HostTargetCfg{Name: "linux", SSHHost: sshDestination, OS: "linux"}
+	sshErr := errors.New("connection timed out")
+	runner := &fixtureRunner{fixtures: map[fixtureCommand]commandFixture{
+		{"", tailscaleCmd}:               {output: `{"Peer":{"fixture":{"DNSName":"ssh-node.example.invalid.","HostName":"linux","Online":true}}}`},
+		{sshDestination, "df -P /"}:      {err: sshErr},
+		{sshDestination, "df -Pi /"}:     {err: sshErr},
+		{sshDestination, failedUnitsCmd}: {err: sshErr},
+	}}
+	adapter := NewAdapter([]domain.HostTargetCfg{host}, runner)
+	result, err := adapter.Probe(t.Context(), request(host.Name, "all", nil))
+	if !errors.Is(err, sshErr) {
+		t.Fatalf("Probe() error = %v, want SSH error", err)
+	}
+	assertFact(t, result, "evidence.tailscale.selfOnline", true, false)
+	assertFact(t, result, "evidence.ssh.reachable", false, false)
+	if len(runner.calls) < 2 || runner.calls[0] != (fixtureCommand{"", tailscaleCmd}) {
+		t.Fatalf("all must start with Tailscale before remote attempts: %#v", runner.calls)
+	}
+}
+
+func TestAllPOSIXCanceledOrDeadlineSSHIsUnavailable(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{"deadline", context.DeadlineExceeded},
+		{"canceled", context.Canceled},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			host := linuxHost()
+			runner := &fixtureRunner{fixtures: map[fixtureCommand]commandFixture{
+				{"", tailscaleCmd}:            {output: `{"Peer":{"fixture":{"DNSName":"linux.tailnet.ts.net.","Online":true}}}`},
+				{linuxDestination, "df -P /"}: {err: tc.err},
+			}}
+			result, err := NewAdapter([]domain.HostTargetCfg{host}, runner).Probe(t.Context(), request(host.Name, "all", nil))
+			if !errors.Is(err, tc.err) {
+				t.Fatalf("Probe() error = %v, want %v", err, tc.err)
+			}
+			assertFact(t, result, "evidence.ssh.reachable", nil, true)
+		})
+	}
+}
+
+func TestLiteralRoleAtDoesNotCollideWithMultiHostScope(t *testing.T) {
+	hosts := configureHosts([]domain.HostTargetCfg{
+		{Name: "solo", SSHHost: "solo.example.invalid", Role: "office@edge", OS: "linux", SystemdUnits: []string{"nginx"}},
+		{Name: "edge", SSHHost: "edge.example.invalid", Role: "office", OS: "linux", SystemdUnits: []string{"nginx"}},
+		{Name: "core", SSHHost: "core.example.invalid", Role: "office", OS: "linux", SystemdUnits: []string{"nginx"}},
+	})
+	if len(hosts) != 3 {
+		t.Fatalf("configureHosts() = %d hosts, want 3", len(hosts))
+	}
+	literal := hosts[0].resourceRef("systemd", "nginx")
+	multi := hosts[1].resourceRef("systemd", "nginx")
+	if hosts[0].scope != "office%40edge" {
+		t.Fatalf("literal role scope = %q, want office%%40edge", hosts[0].scope)
+	}
+	if hosts[1].scope != "office@edge" {
+		t.Fatalf("multi-host scope = %q, want office@edge", hosts[1].scope)
+	}
+	if literal == multi {
+		t.Fatalf("literal role office@edge collided with multi-host office/edge: %q", literal)
+	}
+}
+
+func TestAllStopsRemoteAttemptsAfterSSHTransportFailure(t *testing.T) {
+	sshErr := exec.CommandContext(t.Context(), "sh", "-c", "exit 255").Run()
+	var exitErr *exec.ExitError
+	if !errors.As(sshErr, &exitErr) || exitErr.ExitCode() != 255 {
+		t.Fatalf("synthetic SSH exit status = %v, want exit 255", sshErr)
+	}
+	host := linuxHost()
+	runner := &fixtureRunner{fixtures: map[fixtureCommand]commandFixture{
+		{"", tailscaleCmd}:            {output: `{"Peer":{"fixture":{"DNSName":"linux.tailnet.ts.net.","HostName":"linux","Online":false}}}`},
+		{linuxDestination, "df -P /"}: {err: sshErr},
+	}}
+	adapter := NewAdapter([]domain.HostTargetCfg{host}, runner)
+	result, err := adapter.Probe(t.Context(), request(host.Name, "all", nil))
+	if !errors.Is(err, sshErr) {
+		t.Fatalf("Probe() error = %v, want the initial SSH transport failure", err)
+	}
+	assertFact(t, result, "evidence.tailscale.selfOnline", false, false)
+	assertFact(t, result, "evidence.ssh.reachable", false, false)
+	want := []fixtureCommand{{"", tailscaleCmd}, {linuxDestination, "df -P /"}}
+	if !slices.Equal(runner.calls, want) || runner.invocations != len(want) {
+		t.Fatalf("Probe() commands = %#v (%d attempts), want %#v", runner.calls, runner.invocations, want)
 	}
 }
 
@@ -563,8 +848,9 @@ func TestFailedObservationDoesNotPublishFalseHealthFacts(t *testing.T) {
 		if err == nil {
 			t.Errorf("%s returned no error for a failed observation", req.ProbeKind)
 		}
+		assertFact(t, result, "evidence.os", "linux", false)
 		for _, fact := range result.Facts {
-			if !fact.Unavailable {
+			if !fact.Unavailable && fact.Field != "evidence.os" {
 				t.Errorf("%s published an available fact after a failed observation: %#v", req.ProbeKind, fact)
 			}
 		}
