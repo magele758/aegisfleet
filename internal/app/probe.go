@@ -190,20 +190,54 @@ func (c *ControlPlane) hostConfig(ref string) *domain.HostTargetCfg {
 	if !ok || !strings.HasPrefix(ref, "host:") {
 		return nil
 	}
-	scope, name, ok := strings.Cut(scoped, "/")
-	if !ok {
+	rawScope, rawName, ok := strings.Cut(scoped, "/")
+	if !ok || strings.Contains(rawName, "/") {
 		return nil
 	}
-	scope, _ = url.PathUnescape(scope)
-	name, _ = url.PathUnescape(name)
+	name, nameErr := url.PathUnescape(rawName)
+	if nameErr != nil {
+		return nil
+	}
+	if rawRole, rawHost, hasAt := strings.Cut(rawScope, "@"); hasAt {
+		role, roleErr := url.PathUnescape(rawRole)
+		hostName, hostErr := url.PathUnescape(rawHost)
+		if roleErr != nil || hostErr != nil || role == "" || hostName == "" {
+			return nil
+		}
+		for i := range c.cfg.Hosts {
+			h := &c.cfg.Hosts[i]
+			if h.Role == role && h.Name == hostName && (kind != "host" || h.Name == name) {
+				return h
+			}
+		}
+		return nil
+	}
+	scope, scopeErr := url.PathUnescape(rawScope)
+	if scopeErr != nil || scope == "" {
+		return nil
+	}
+	if kind == "host" {
+		for i := range c.cfg.Hosts {
+			h := &c.cfg.Hosts[i]
+			if h.Name == name && (scope == h.Role || scope == h.Name) {
+				return h
+			}
+		}
+		return nil
+	}
 	for i := range c.cfg.Hosts {
 		h := &c.cfg.Hosts[i]
-		if kind == "host" && h.Name == name || scope == h.Role+"@"+h.Name || scope == h.Name {
+		if h.Role == "" && h.Name == scope {
 			return h
 		}
 	}
 	for i := range c.cfg.Hosts {
 		if h := &c.cfg.Hosts[i]; h.Role == scope {
+			return h
+		}
+	}
+	for i := range c.cfg.Hosts {
+		if h := &c.cfg.Hosts[i]; h.Name == scope {
 			return h
 		}
 	}
