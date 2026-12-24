@@ -574,15 +574,34 @@ func windowsExitStatus(t *testing.T, code int) error {
 	return err
 }
 
+func windowsSignaledStatus(t *testing.T) error {
+	t.Helper()
+	cmd := exec.Command("sleep", "30")
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start signaled process: %v", err)
+	}
+	if err := cmd.Process.Kill(); err != nil {
+		t.Fatalf("kill signaled process: %v", err)
+	}
+	err := cmd.Wait()
+	var exitErr *exec.ExitError
+	if !errors.As(err, &exitErr) || exitErr.ExitCode() >= 0 {
+		t.Fatalf("signaled exit status = %v, want ExitCode < 0", err)
+	}
+	return err
+}
+
 func TestMinimalNativeWindowsOmitsOptionalUnavailableFacts(t *testing.T) {
 	host := domain.HostTargetCfg{Name: "win-node", SSHHost: windowsDestination, SSHPort: 2222, OS: "windows"}
 	runner := nativeWindowsRunner(host, commandFixture{output: `{"disk":{"usedPercent":40}}`})
+	runner.fixtures[fixtureCommand{"", tailscaleCmd}] = commandFixture{err: errors.New("tailscale must not run for a minimal Windows host")}
 	result := probe(t, NewAdapter([]domain.HostTargetCfg{host}, runner), request(host.Name, "all", nil))
 	assertFact(t, result, "evidence.ssh.reachable", true, false)
 	assertFact(t, result, "evidence.disk.usedPercent", 40, false)
 	for _, field := range []string{
 		"evidence.gpu.visible", "evidence.gpu.name", "evidence.tunnel.portOpen",
 		"evidence.winservice.state", "evidence.winservice.expectedRunning", "evidence.winservice.critical",
+		"evidence.tailscale.selfOnline", "evidence.tailscale.path",
 		"evidence.tailscale.tailscaledActive", "evidence.tailscale.remoteHealthWarnCount",
 		"evidence.winupdate.auOptions", "evidence.winupdate.auPolicyMatch",
 		"evidence.proxy.portOpen", "evidence.proxy.processRunning",
@@ -594,6 +613,11 @@ func TestMinimalNativeWindowsOmitsOptionalUnavailableFacts(t *testing.T) {
 	for _, fact := range result.Facts {
 		if fact.Unavailable {
 			t.Errorf("minimal Windows host emitted unavailable fact %#v", fact)
+		}
+	}
+	for _, call := range runner.calls {
+		if call.command == tailscaleCmd || strings.Contains(call.command, "tailscale") {
+			t.Fatalf("minimal Windows host invoked Tailscale: %#v", runner.calls)
 		}
 	}
 	script := windowsGeneratedScript(t, host, "all")
@@ -614,6 +638,7 @@ func TestNativeWindowsSSHFailureClassification(t *testing.T) {
 	}{
 		{name: "exit_255", err: windowsExitStatus(t, 255), reachable: false},
 		{name: "exit_1", err: windowsExitStatus(t, 1), reachable: true},
+		{name: "exit_neg1", err: windowsSignaledStatus(t), unavailable: true},
 		{name: "deadline", err: context.DeadlineExceeded, unavailable: true},
 		{name: "canceled", err: context.Canceled, unavailable: true},
 		{name: "malformed_json", output: `{"disk":{`, reachable: true},
@@ -657,6 +682,18 @@ func TestNativeWindowsServiceExpectationsAndUpdateRebootPolicy(t *testing.T) {
 	}`})
 	result = probe(t, NewAdapter([]domain.HostTargetCfg{host}, runner), request(host.Name, "all", nil))
 	assertFact(t, result, "evidence.winupdate.auPolicyMatch", nil, true)
+
+	host = nativeWindowsHost()
+	host.Windows.UpdatePolicy.CheckOrchestratorRebootTask = false
+	host.Windows.UpdatePolicy.CheckRebootPending = false
+	runner = nativeWindowsRunner(host, commandFixture{output: `{
+		"disk":{"usedPercent":73},
+		"update":{"auOptions":2,"noAutoRebootLoggedOn":true}
+	}`})
+	result = probe(t, NewAdapter([]domain.HostTargetCfg{host}, runner), request(host.Name, "all", nil))
+	assertNoFact(t, result, "evidence.winupdate.orchestratorRebootEnabled")
+	assertNoFact(t, result, "evidence.winupdate.rebootPending")
+	assertNoFact(t, result, "evidence.winupdate.rebootPendingReasonsCount")
 }
 
 func TestNativeWindowsProcessOnlyProxyOmitsPortOpen(t *testing.T) {
@@ -666,6 +703,12 @@ func TestNativeWindowsProcessOnlyProxyOmitsPortOpen(t *testing.T) {
 	result := probe(t, NewAdapter([]domain.HostTargetCfg{host}, runner), request(host.Name, "all", nil))
 	assertWindowsFact(t, result, "host:win_proxy/win-node/local-proxy", "evidence.proxy.processRunning", true, false)
 	assertNoFact(t, result, "evidence.proxy.portOpen")
+	assertNoFact(t, result, "evidence.proxy.runningAsService")
+
+	host.Windows.Proxy.RequireSession0 = true
+	runner = nativeWindowsRunner(host, commandFixture{output: `{"disk":{"usedPercent":73},"proxy":{"processRunning":true,"sessionId":1}}`})
+	result = probe(t, NewAdapter([]domain.HostTargetCfg{host}, runner), request(host.Name, "all", nil))
+	assertWindowsFact(t, result, "host:win_proxy/win-node/local-proxy", "evidence.proxy.runningAsService", false, false)
 }
 
 func TestNativeWindowsEventLogQueriesCategoriesSeparately(t *testing.T) {
@@ -684,6 +727,30 @@ func TestNativeWindowsEventLogQueriesCategoriesSeparately(t *testing.T) {
 	}
 	if strings.Contains(script, "Id = @($planned + $unexpected + $nicResets") {
 		t.Fatal("event log script still queries planned, unexpected, and NIC reset IDs together")
+	}
+	fnStart := strings.Index(script, "function Read-ProbeWinEvents")
+	if fnStart < 0 {
+		t.Fatal("event log script missing Read-ProbeWinEvents")
+	}
+	fnBody := script[fnStart:]
+	if end := strings.Index(fnBody, "\n$plannedRes"); end > 0 {
+		fnBody = fnBody[:end]
+	}
+	if strings.Contains(fnBody, "return @()") || strings.Contains(fnBody, "return $null") {
+		t.Fatal("Read-ProbeWinEvents still uses a bare empty/null return that PowerShell unrolls")
+	}
+	if !strings.Contains(fnBody, "return @{ ok = $true; items = @($events) }") ||
+		!strings.Contains(fnBody, "return @{ ok = $true; items = @() }") ||
+		!strings.Contains(fnBody, "return @{ ok = $false; items = @() }") {
+		t.Fatal("Read-ProbeWinEvents must return @{ ok = ...; items = ... }")
+	}
+	for _, caller := range []string{"$plannedRes.ok", "$unexpectedRes.ok", "$nicResetRes.ok", "$plannedRes.items", "$unexpectedRes.items", "$nicResetRes.items"} {
+		if !strings.Contains(script, caller) {
+			t.Fatalf("event log script missing hashtable caller check %q", caller)
+		}
+	}
+	if strings.Contains(script, "Read-ProbeWinEvents @(1074)") && !strings.Contains(script, "$restartRes.ok") {
+		t.Fatal("restart event caller does not check $restartRes.ok")
 	}
 
 	runner := nativeWindowsRunner(host, commandFixture{output: `{"eventLog":{"plannedRebootCount":null,"wuRebootDetected":null,"unexpectedShutdownCount":null,"nicResetCount":null,"lastEventId":1074}}`})

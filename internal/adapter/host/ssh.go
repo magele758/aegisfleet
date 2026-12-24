@@ -125,6 +125,7 @@ func (s *probeSession) remote(command string, args ...string) ([]byte, error) {
 		return nil, s.sshTransportErr
 	}
 	if err := s.ctx.Err(); err != nil {
+		s.markSSHIncomplete(err)
 		return nil, err
 	}
 	// OpenSSH sends one command string to the remote shell. Each caller selects
@@ -152,7 +153,17 @@ func (s *probeSession) remote(command string, args ...string) ([]byte, error) {
 			s.sshTransportErr = err
 		}
 	}
+	s.markSSHIncomplete(err)
 	return output, err
+}
+
+func (s *probeSession) markSSHIncomplete(err error) {
+	if s.sshReachable {
+		return
+	}
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) || s.ctx.Err() != nil {
+		s.sshIncomplete = true
+	}
 }
 
 func (s *probeSession) sshArgs(command string) []string {

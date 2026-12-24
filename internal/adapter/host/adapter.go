@@ -97,7 +97,11 @@ func (a *Adapter) Probe(ctx context.Context, req domain.ProbeRequest) (domain.Pr
 		}
 	}
 	if req.ProbeKind == "all" && !h.isWindows() && s.sshAttempted {
-		s.fact("evidence.ssh.reachable", s.sshReachable, false)
+		if !s.sshReachable && s.sshIncomplete {
+			s.fact("evidence.ssh.reachable", nil, true)
+		} else {
+			s.fact("evidence.ssh.reachable", s.sshReachable, false)
+		}
 	}
 	return s.result, errors.Join(failures...)
 }
@@ -117,7 +121,11 @@ func (h *configuredHost) plan(req domain.ProbeRequest, selected registeredResour
 		return nil, fmt.Errorf("all probe requires a host target and no parameters")
 	}
 	if h.isWindows() {
-		return []probeStep{{kind: "tailscale"}, {kind: "win_batch"}}, nil
+		steps := []probeStep{{kind: "win_batch"}}
+		if h.windowsTailscaleConfigured() {
+			steps = append([]probeStep{{kind: "tailscale"}}, steps...)
+		}
+		return steps, nil
 	}
 	kinds := []string{"tailscale", "disk"}
 	if h.isLinux() {
@@ -251,6 +259,7 @@ type probeSession struct {
 	result           domain.ProbeResult
 	sshAttempted     bool
 	sshReachable     bool
+	sshIncomplete    bool
 	stopOnSSHFailure bool
 	sshTransportErr  error
 }

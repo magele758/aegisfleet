@@ -116,8 +116,28 @@ func decodeWindowsBatch(output []byte) (windowsBatchSnapshot, error) {
 
 type windowsProbeConfig struct {
 	domain.WindowsHostCfg
-	TunnelPorts []int `json:"tunnel_ports,omitempty"`
-	HasGPU      bool  `json:"-"`
+	TunnelPorts      []int `json:"tunnel_ports,omitempty"`
+	HasGPU           bool  `json:"-"`
+	includeTailscale bool  `json:"-"`
+}
+
+func (h *configuredHost) windowsTailscaleConfigured() bool {
+	if h.cfg.TailscaleNode != "" {
+		return true
+	}
+	if h.cfg.Windows == nil {
+		return false
+	}
+	return windowsServicesIncludeTailscale(h.cfg.Windows.Services)
+}
+
+func windowsServicesIncludeTailscale(services []domain.WinServiceCfg) bool {
+	for _, service := range services {
+		if strings.EqualFold(service.Name, "Tailscale") {
+			return true
+		}
+	}
+	return false
 }
 
 func checkedWindowsName(kind, value string) (string, error) {
@@ -196,7 +216,11 @@ func newWindowsProbeConfig(target domain.HostTargetCfg, step probeStep) (windows
 		}
 	}
 
-	out := windowsProbeConfig{WindowsHostCfg: *windows, HasGPU: target.HasGPU}
+	out := windowsProbeConfig{
+		WindowsHostCfg:   *windows,
+		HasGPU:           target.HasGPU,
+		includeTailscale: target.TailscaleNode != "" || windowsServicesIncludeTailscale(windows.Services),
+	}
 	switch step.kind {
 	case "win_batch":
 		out.TunnelPorts = host.TunnelPorts
@@ -209,6 +233,7 @@ func newWindowsProbeConfig(target domain.HostTargetCfg, step probeStep) (windows
 		out.Services = slices.DeleteFunc(out.Services, func(service domain.WinServiceCfg) bool {
 			return !slices.Contains(step.names, service.Name)
 		})
+		out.includeTailscale = target.TailscaleNode != "" || windowsServicesIncludeTailscale(out.Services)
 	case "wsl":
 		if out.WSL != nil {
 			out.WSL.Distros = slices.DeleteFunc(slices.Clone(out.WSL.Distros), func(distro string) bool {
@@ -231,13 +256,17 @@ func (cfg windowsProbeConfig) script(kind string) (string, error) {
 	if cfg.includeWindowsSection(kind, "tunnel") || cfg.includeWindowsSection(kind, "win_proxy") {
 		script.WriteString(windowsListenerScript)
 	}
-	if cfg.includeWindowsSection(kind, "gpu") || cfg.includeWindowsSection(kind, "win_service") {
+	queryTailscale := cfg.includeTailscale && (kind == "win_batch" || kind == "win_service")
+	if cfg.includeWindowsSection(kind, "gpu") || cfg.includeWindowsSection(kind, "win_service") || queryTailscale {
 		script.WriteString(windowsNativeScript)
 	}
 	for _, section := range windowsProbeSections {
 		if cfg.includeWindowsSection(kind, section.kind) {
 			script.WriteString(section.script)
 		}
+	}
+	if queryTailscale {
+		script.WriteString(windowsRemoteTailscaleScript)
 	}
 	script.WriteString("ConvertTo-Json -InputObject $result -Depth 8 -Compress\n")
 	return script.String(), nil
@@ -312,9 +341,16 @@ func (s *probeSession) recordWindowsSSHFailure(err error) {
 		return
 	}
 	var exitErr *exec.ExitError
-	if errors.As(err, &exitErr) && exitErr.ExitCode() != 255 {
-		s.fact("evidence.ssh.reachable", true, false)
-		return
+	if errors.As(err, &exitErr) {
+		code := exitErr.ExitCode()
+		if code > 0 && code < 255 {
+			s.fact("evidence.ssh.reachable", true, false)
+			return
+		}
+		if code < 0 {
+			s.fact("evidence.ssh.reachable", nil, true)
+			return
+		}
 	}
 	s.fact("evidence.ssh.reachable", false, false)
 }
@@ -357,14 +393,14 @@ func (s *probeSession) recordWindowsBatch(kind string, cfg windowsProbeConfig, b
 	}
 	if cfg.includeWindowsSection(kind, "win_service") {
 		s.recordWindowsServices(cfg.Services, batch.Services)
-		if emitWindowsTailscaleFacts(kind, cfg, batch) {
-			var active *bool
-			if state := windowsEnum(batch.Tailscale.BackendState, "Running", "Stopped", "NeedsLogin", "NeedsMachineAuth", "NoState", "Starting", "InUseOtherUser"); state != nil {
-				active = new(*state == "Running")
-			}
-			windowsFact(s, host, "evidence.tailscale.tailscaledActive", active)
-			windowsFact(s, host, "evidence.tailscale.remoteHealthWarnCount", windowsInt(batch.Tailscale.HealthWarnCount, 0, math.MaxInt))
+	}
+	if emitWindowsTailscaleFacts(kind, cfg, batch) {
+		var active *bool
+		if state := windowsEnum(batch.Tailscale.BackendState, "Running", "Stopped", "NeedsLogin", "NeedsMachineAuth", "NoState", "Starting", "InUseOtherUser"); state != nil {
+			active = new(*state == "Running")
 		}
+		windowsFact(s, host, "evidence.tailscale.tailscaledActive", active)
+		windowsFact(s, host, "evidence.tailscale.remoteHealthWarnCount", windowsInt(batch.Tailscale.HealthWarnCount, 0, math.MaxInt))
 	}
 	if cfg.includeWindowsSection(kind, "win_update") {
 		s.recordWindowsUpdate(cfg.UpdatePolicy, batch.Update)
@@ -460,9 +496,13 @@ func (s *probeSession) recordWindowsUpdate(cfg *domain.WinUpdatePolicyCfg, updat
 	windowsFact(s, host, "evidence.winupdate.auOptions", options)
 	windowsFact(s, host, "evidence.winupdate.auPolicyMatch", match)
 	windowsFact(s, host, "evidence.winupdate.noAutoRebootLoggedOn", update.NoAutoRebootLoggedOn)
-	windowsFact(s, host, "evidence.winupdate.orchestratorRebootEnabled", update.OrchestratorRebootEnabled)
-	windowsFact(s, host, "evidence.winupdate.rebootPending", pending)
-	windowsFact(s, host, "evidence.winupdate.rebootPendingReasonsCount", reasons)
+	if cfg != nil && cfg.CheckOrchestratorRebootTask {
+		windowsFact(s, host, "evidence.winupdate.orchestratorRebootEnabled", update.OrchestratorRebootEnabled)
+	}
+	if cfg != nil && cfg.CheckRebootPending {
+		windowsFact(s, host, "evidence.winupdate.rebootPending", pending)
+		windowsFact(s, host, "evidence.winupdate.rebootPendingReasonsCount", reasons)
+	}
 }
 
 func allWindowsChecks(values []*bool) *bool {
@@ -510,7 +550,9 @@ func (s *probeSession) recordWindowsProxy(cfg *domain.WinProxyCfg, proxy windows
 		}
 		switch {
 		case cfg.ServiceName == "":
-			asService = sessionZero
+			if cfg.RequireSession0 {
+				asService = sessionZero
+			}
 		case cfg.RequireSession0 && cfg.ProcessName != "":
 			asService = allWindowsChecks([]*bool{proxy.ServiceRunning, sessionZero})
 		default:
@@ -521,7 +563,9 @@ func (s *probeSession) recordWindowsProxy(cfg *domain.WinProxyCfg, proxy windows
 		windowsFact(s, target, "evidence.proxy.portOpen", allWindowsChecks(ports))
 	}
 	windowsFact(s, target, "evidence.proxy.processRunning", proxy.ProcessRunning)
-	windowsFact(s, target, "evidence.proxy.runningAsService", asService)
+	if cfg == nil || cfg.ServiceName != "" || cfg.RequireSession0 {
+		windowsFact(s, target, "evidence.proxy.runningAsService", asService)
+	}
 	windowsFact(s, target, "evidence.proxy.sessionId", session)
 	windowsFact(s, target, "evidence.proxy.tunActive", proxy.TUNActive)
 	windowsFact(s, target, "evidence.proxy.tailnetRouteHijacked", proxy.TailnetRouteHijacked)
@@ -759,7 +803,9 @@ try {
         }
     }
 } catch {}
+`
 
+const windowsRemoteTailscaleScript = `
 try {
     $tailscale = Get-Command -Name 'tailscale.exe' -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
     $tailscalePath = $tailscale.Source
@@ -970,38 +1016,50 @@ if ($cfg.event_log) {
 }
 function Read-ProbeWinEvents([object[]]$ids) {
     $wanted = @($ids | Where-Object { $null -ne $_ })
-    if ($wanted.Count -eq 0) { return @() }
+    if ($wanted.Count -eq 0) { return @{ ok = $true; items = @() } }
     try {
-        return @(Get-WinEvent -FilterHashtable @{
+        $events = @(Get-WinEvent -FilterHashtable @{
             LogName = 'System'
             Id = $wanted
             StartTime = (Get-Date).AddMinutes(-$lookback)
         } -MaxEvents 50)
+        return @{ ok = $true; items = @($events) }
     } catch {
-        if ($_.FullyQualifiedErrorId -match '^NoMatchingEventsFound(,|$)') { return @() }
-        return $null
+        if ($_.FullyQualifiedErrorId -match '^NoMatchingEventsFound(,|$)') { return @{ ok = $true; items = @() } }
+        return @{ ok = $false; items = @() }
     }
 }
-$plannedEvents = Read-ProbeWinEvents $planned
-$unexpectedEvents = Read-ProbeWinEvents $unexpected
-$nicResetEvents = Read-ProbeWinEvents $nicResets
+$plannedRes = Read-ProbeWinEvents $planned
+$unexpectedRes = Read-ProbeWinEvents $unexpected
+$nicResetRes = Read-ProbeWinEvents $nicResets
+$plannedEvents = $null
+$unexpectedEvents = $null
+$nicResetEvents = $null
+if ($plannedRes.ok) { $plannedEvents = @($plannedRes.items) }
+if ($unexpectedRes.ok) { $unexpectedEvents = @($unexpectedRes.items) }
+if ($nicResetRes.ok) { $nicResetEvents = @($nicResetRes.items) }
 $restartEvents = $plannedEvents
 $restartTruncated = $false
 if ($planned -contains 1074) {
-    if ($null -ne $plannedEvents -and $plannedEvents.Count -ge 50) { $restartTruncated = $true }
+    if ($plannedRes.ok -and $plannedRes.items.Count -ge 50) { $restartTruncated = $true }
 } else {
-    $restartEvents = Read-ProbeWinEvents @(1074)
-    if ($null -ne $restartEvents -and $restartEvents.Count -ge 50) { $restartTruncated = $true }
+    $restartRes = Read-ProbeWinEvents @(1074)
+    if ($restartRes.ok) {
+        $restartEvents = @($restartRes.items)
+        if ($restartRes.items.Count -ge 50) { $restartTruncated = $true }
+    } else {
+        $restartEvents = $null
+    }
 }
 $event = @{plannedRebootCount = $null; wuRebootDetected = $false; unexpectedShutdownCount = $null; nicResetCount = $null}
-if ($null -ne $plannedEvents) {
-    if ($plannedEvents.Count -ge 50) { $event.plannedRebootCount = $null } else { $event.plannedRebootCount = $plannedEvents.Count }
+if ($plannedRes.ok) {
+    if ($plannedRes.items.Count -ge 50) { $event.plannedRebootCount = $null } else { $event.plannedRebootCount = $plannedRes.items.Count }
 }
-if ($null -ne $unexpectedEvents) {
-    if ($unexpectedEvents.Count -ge 50) { $event.unexpectedShutdownCount = $null } else { $event.unexpectedShutdownCount = $unexpectedEvents.Count }
+if ($unexpectedRes.ok) {
+    if ($unexpectedRes.items.Count -ge 50) { $event.unexpectedShutdownCount = $null } else { $event.unexpectedShutdownCount = $unexpectedRes.items.Count }
 }
-if ($null -ne $nicResetEvents) {
-    if ($nicResetEvents.Count -ge 50) { $event.nicResetCount = $null } else { $event.nicResetCount = $nicResetEvents.Count }
+if ($nicResetRes.ok) {
+    if ($nicResetRes.items.Count -ge 50) { $event.nicResetCount = $null } else { $event.nicResetCount = $nicResetRes.items.Count }
 }
 $newest = $null
 foreach ($group in @($plannedEvents, $unexpectedEvents, $nicResetEvents, $restartEvents)) {

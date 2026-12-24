@@ -548,25 +548,63 @@ func TestTailscaleSnapshotIncludesOnlyMatchedNode(t *testing.T) {
 
 func TestTailscaleFallsBackFromExplicitNodeToSSHThenName(t *testing.T) {
 	const output = `{"Peer":{"ssh":{"DNSName":"linux.tailnet.ts.net.","Online":true},"name":{"HostName":"linux-name","Online":false}}}`
-	for _, tc := range []struct {
-		name, destination string
-		online            bool
-	}{
-		{"ssh", linuxDestination, true},
-		{"name", "aegis@linux-ssh-alias.example.invalid", false},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
+	host := linuxHost()
+	host.Name = "linux-name"
+	host.SSHHost = linuxDestination
+	host.TailscaleNode = "absent.tailnet.ts.net"
+	runner := &fixtureRunner{fixtures: map[fixtureCommand]commandFixture{
+		{"", tailscaleCmd}: {output: output},
+	}}
+	status := probe(t, NewAdapter([]domain.HostTargetCfg{host}, runner), request(host.Name, "tailscale", nil))
+	assertFact(t, status, "evidence.tailscale.selfOnline", true, false)
+
+	host.SSHHost = "linux-alias"
+	host.TailscaleNode = ""
+	runner = &fixtureRunner{fixtures: map[fixtureCommand]commandFixture{
+		{"", tailscaleCmd}: {output: output},
+	}}
+	status = probe(t, NewAdapter([]domain.HostTargetCfg{host}, runner), request(host.Name, "tailscale", nil))
+	assertFact(t, status, "evidence.tailscale.selfOnline", false, false)
+}
+
+func TestTailscaleAbsentIPOrFQDNDoesNotMatchPeerByName(t *testing.T) {
+	const output = `{"Peer":{"other":{"HostName":"linux-name","DNSName":"other.tailnet.ts.net.","TailscaleIPs":["100.64.0.8"],"Online":true}}}`
+	for _, destination := range []string{"100.64.0.9", "missing.tailnet.ts.net", "aegis@missing.tailnet.ts.net"} {
+		t.Run(destination, func(t *testing.T) {
 			host := linuxHost()
 			host.Name = "linux-name"
-			host.SSHHost = tc.destination
-			host.TailscaleNode = "absent.tailnet.ts.net"
+			host.SSHHost = destination
 			runner := &fixtureRunner{fixtures: map[fixtureCommand]commandFixture{
 				{"", tailscaleCmd}: {output: output},
 			}}
-			adapter := NewAdapter([]domain.HostTargetCfg{host}, runner)
-			status := probe(t, adapter, request(host.Name, "tailscale", nil))
-			assertFact(t, status, "evidence.tailscale.selfOnline", tc.online, false)
+			result, err := NewAdapter([]domain.HostTargetCfg{host}, runner).Probe(t.Context(), request(host.Name, "tailscale", nil))
+			if err == nil {
+				t.Fatal("Probe() succeeded, want absent Tailscale node")
+			}
+			assertNoAvailableTailscaleFacts(t, result)
 		})
+	}
+
+	host := linuxHost()
+	host.Name = "linux-name"
+	host.SSHHost = linuxDestination
+	host.TailscaleNode = "absent.tailnet.ts.net"
+	runner := &fixtureRunner{fixtures: map[fixtureCommand]commandFixture{
+		{"", tailscaleCmd}: {output: output},
+	}}
+	result, err := NewAdapter([]domain.HostTargetCfg{host}, runner).Probe(t.Context(), request(host.Name, "tailscale", nil))
+	if err == nil {
+		t.Fatal("Probe() succeeded, want configured Tailscale node to stay unmatched")
+	}
+	assertNoAvailableTailscaleFacts(t, result)
+}
+
+func assertNoAvailableTailscaleFacts(t *testing.T, result domain.ProbeResult) {
+	t.Helper()
+	for _, fact := range result.Facts {
+		if strings.HasPrefix(fact.Field, "evidence.tailscale.") && !fact.Unavailable {
+			t.Errorf("absent IP/FQDN attached another peer: %#v", fact)
+		}
 	}
 }
 
@@ -649,7 +687,7 @@ func TestAllReportsUnreachableSSHAlongsideOnlineTailscale(t *testing.T) {
 	host := domain.HostTargetCfg{Name: "linux", SSHHost: sshDestination, OS: "linux"}
 	sshErr := errors.New("connection timed out")
 	runner := &fixtureRunner{fixtures: map[fixtureCommand]commandFixture{
-		{"", tailscaleCmd}:               {output: `{"Peer":{"fixture":{"HostName":"linux","Online":true}}}`},
+		{"", tailscaleCmd}:               {output: `{"Peer":{"fixture":{"DNSName":"ssh-node.example.invalid.","HostName":"linux","Online":true}}}`},
 		{sshDestination, "df -P /"}:      {err: sshErr},
 		{sshDestination, "df -Pi /"}:     {err: sshErr},
 		{sshDestination, failedUnitsCmd}: {err: sshErr},
@@ -666,6 +704,51 @@ func TestAllReportsUnreachableSSHAlongsideOnlineTailscale(t *testing.T) {
 	}
 }
 
+func TestAllPOSIXCanceledOrDeadlineSSHIsUnavailable(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{"deadline", context.DeadlineExceeded},
+		{"canceled", context.Canceled},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			host := linuxHost()
+			runner := &fixtureRunner{fixtures: map[fixtureCommand]commandFixture{
+				{"", tailscaleCmd}:            {output: `{"Peer":{"fixture":{"DNSName":"linux.tailnet.ts.net.","Online":true}}}`},
+				{linuxDestination, "df -P /"}: {err: tc.err},
+			}}
+			result, err := NewAdapter([]domain.HostTargetCfg{host}, runner).Probe(t.Context(), request(host.Name, "all", nil))
+			if !errors.Is(err, tc.err) {
+				t.Fatalf("Probe() error = %v, want %v", err, tc.err)
+			}
+			assertFact(t, result, "evidence.ssh.reachable", nil, true)
+		})
+	}
+}
+
+func TestLiteralRoleAtDoesNotCollideWithMultiHostScope(t *testing.T) {
+	hosts := configureHosts([]domain.HostTargetCfg{
+		{Name: "solo", SSHHost: "solo.example.invalid", Role: "office@edge", OS: "linux", SystemdUnits: []string{"nginx"}},
+		{Name: "edge", SSHHost: "edge.example.invalid", Role: "office", OS: "linux", SystemdUnits: []string{"nginx"}},
+		{Name: "core", SSHHost: "core.example.invalid", Role: "office", OS: "linux", SystemdUnits: []string{"nginx"}},
+	})
+	if len(hosts) != 3 {
+		t.Fatalf("configureHosts() = %d hosts, want 3", len(hosts))
+	}
+	literal := hosts[0].resourceRef("systemd", "nginx")
+	multi := hosts[1].resourceRef("systemd", "nginx")
+	if hosts[0].scope != "office%40edge" {
+		t.Fatalf("literal role scope = %q, want office%%40edge", hosts[0].scope)
+	}
+	if hosts[1].scope != "office@edge" {
+		t.Fatalf("multi-host scope = %q, want office@edge", hosts[1].scope)
+	}
+	if literal == multi {
+		t.Fatalf("literal role office@edge collided with multi-host office/edge: %q", literal)
+	}
+}
+
 func TestAllStopsRemoteAttemptsAfterSSHTransportFailure(t *testing.T) {
 	sshErr := exec.CommandContext(t.Context(), "sh", "-c", "exit 255").Run()
 	var exitErr *exec.ExitError
@@ -674,7 +757,7 @@ func TestAllStopsRemoteAttemptsAfterSSHTransportFailure(t *testing.T) {
 	}
 	host := linuxHost()
 	runner := &fixtureRunner{fixtures: map[fixtureCommand]commandFixture{
-		{"", tailscaleCmd}:            {output: `{"Peer":{"fixture":{"HostName":"linux","Online":false}}}`},
+		{"", tailscaleCmd}:            {output: `{"Peer":{"fixture":{"DNSName":"linux.tailnet.ts.net.","HostName":"linux","Online":false}}}`},
 		{linuxDestination, "df -P /"}: {err: sshErr},
 	}}
 	adapter := NewAdapter([]domain.HostTargetCfg{host}, runner)
