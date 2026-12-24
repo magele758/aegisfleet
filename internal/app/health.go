@@ -49,17 +49,57 @@ func summarizeHealth(samples []healthSample, incomplete bool) (string, []string)
 	return "healthy", nil
 }
 
+type winServiceMeta struct {
+	expectedRunning bool
+	hasExpected     bool
+	critical        bool
+	hasCritical     bool
+}
+
 func probeSamples(req domain.ProbeRequest, facts []domain.EvidenceFact, diskWarn float64) []healthSample {
-	var samples []healthSample
 	hostScope := probeHostScope(req, facts)
+	var svcMeta map[string]winServiceMeta
+	for _, fact := range facts {
+		if fact.SourceTrust != domain.TrustAuthenticatedProbe || fact.Unavailable || !sameProbeTarget(req, fact, hostScope) {
+			continue
+		}
+		if fact.Field != "evidence.winservice.expectedRunning" && fact.Field != "evidence.winservice.critical" {
+			continue
+		}
+		flag, ok := fact.Value.(bool)
+		if !ok {
+			continue
+		}
+		if svcMeta == nil {
+			svcMeta = make(map[string]winServiceMeta)
+		}
+		m := svcMeta[fact.TargetRef]
+		if fact.Field == "evidence.winservice.expectedRunning" {
+			m.expectedRunning, m.hasExpected = flag, true
+		} else {
+			m.critical, m.hasCritical = flag, true
+		}
+		svcMeta[fact.TargetRef] = m
+	}
+	var samples []healthSample
 	for _, fact := range facts {
 		if fact.SourceTrust != domain.TrustAuthenticatedProbe || !sameProbeTarget(req, fact, hostScope) {
 			continue
 		}
 		sample := factHealth(fact, diskWarn)
-		if sample.group != "" {
-			samples = append(samples, sample)
+		if sample.group == "" {
+			continue
 		}
+		if fact.Field == "evidence.winservice.state" && sample.known && !sample.healthy {
+			if m, ok := svcMeta[fact.TargetRef]; ok {
+				if m.hasExpected && !m.expectedRunning {
+					sample.healthy = true
+				} else if m.hasCritical && !m.critical {
+					sample.symptom = "win-service-warn"
+				}
+			}
+		}
+		samples = append(samples, sample)
 	}
 	return samples
 }
@@ -101,7 +141,8 @@ func sameProbeTarget(req domain.ProbeRequest, fact domain.EvidenceFact, hostScop
 	if parts[0] == "host:host" {
 		return parts[2] == hostName && parts[1] == hostScope
 	}
-	return req.ProbeKind == "all" && (parts[1] == hostScope || parts[1] == hostScope+"@"+hostName)
+	return (req.ProbeKind == "all" || parts[0] == "host:"+req.ProbeKind) &&
+		(parts[1] == hostScope || parts[1] == hostScope+"@"+hostName)
 }
 
 func factHealth(f domain.EvidenceFact, diskWarn float64) healthSample {
@@ -149,7 +190,7 @@ func factHealth(f domain.EvidenceFact, diskWarn float64) healthSample {
 		return healthSample{"win_service", "win-service-failure", text && state != "", state == "running"}
 	case "evidence.winservice.startTypeMatch":
 		return healthSample{"win_service_cfg", "win-service-config-drift", boolean, flag}
-	case "evidence.proxy.portOpen":
+	case "evidence.proxy.portOpen", "evidence.proxy.processRunning":
 		return healthSample{"win_proxy", "win-proxy-down", boolean, flag}
 	case "evidence.proxy.tailnetRouteHijacked":
 		return healthSample{"win_proxy", "win-proxy-down", boolean, !flag}
@@ -405,13 +446,29 @@ func (a *dismissAdapter) Probe(ctx context.Context, req domain.ProbeRequest) (do
 
 func dismissHostGroup(req domain.ProbeRequest, symptom, group string) bool {
 	if req.ProbeKind != "all" {
+		switch symptom {
+		case "win-service-config-drift":
+			return req.ProbeKind == "win_service" && group == "win_service_cfg"
+		case "win-proxy-session-drift":
+			return req.ProbeKind == "win_proxy" && group == "win_proxy_session"
+		case "win-reboot-pending":
+			return req.ProbeKind == "win_update" && group == "win_reboot_pending"
+		case "win-nic-power-drift":
+			return req.ProbeKind == "win_nic" && group == "win_nic_power"
+		case "win-planned-reboot":
+			return req.ProbeKind == "win_eventlog" && group == "win_eventlog_planned"
+		case "win-nic-reset":
+			return req.ProbeKind == "win_eventlog" && group == "win_eventlog_nic"
+		case "wsl-memory-high":
+			return req.ProbeKind == "wsl" && group == "wsl_memory"
+		}
 		return req.ProbeKind == group
 	}
 	switch {
 	case strings.Contains(symptom, "disk") || strings.Contains(symptom, "inode"):
 		return group == "disk"
 	case strings.Contains(symptom, "ssh-unreachable"):
-		return group == "ssh" || group == "tailscale" || group == "tailscale-path"
+		return group == "ssh"
 	case strings.Contains(symptom, "tailscale") || strings.Contains(symptom, "reachab"):
 		return group == "tailscale" || group == "tailscale-path"
 	case strings.Contains(symptom, "gpu") || strings.Contains(symptom, "nvml"):
@@ -426,8 +483,6 @@ func dismissHostGroup(req domain.ProbeRequest, symptom, group string) bool {
 		return group == "docker"
 	case strings.Contains(symptom, "launchd"):
 		return group == "launchd"
-	case strings.Contains(symptom, "ssh-unreachable"):
-		return group == "ssh" || group == "tailscale" || group == "tailscale-path"
 	case strings.Contains(symptom, "win-service-config-drift"):
 		return group == "win_service_cfg"
 	case strings.Contains(symptom, "win-service"):

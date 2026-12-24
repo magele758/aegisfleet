@@ -1,10 +1,21 @@
 package app
 
 import (
+	"context"
 	"testing"
 
+	"github.com/magele758/aegisfleet/internal/adapter/host"
 	"github.com/magele758/aegisfleet/internal/domain"
 )
+
+type stubHostRunner struct{}
+
+func (stubHostRunner) Run(_ context.Context, name string, _ ...string) ([]byte, error) {
+	if name == "tailscale" {
+		return []byte(`{"BackendState":"Running","Self":{"HostName":"windows-edge","Online":true}}`), nil
+	}
+	return []byte(`{}`), nil
+}
 
 func TestClassifyProbeSSHBlackholeUsesAuthenticatedEvidence(t *testing.T) {
 	req := domain.ProbeRequest{Plane: domain.PlaneHost, TargetRef: "win-edge", ProbeKind: "all"}
@@ -41,6 +52,7 @@ func TestWindowsHealthMappingsAndPaging(t *testing.T) {
 		{"evidence.winservice.state", "stopped", "running", "win-service-failure", "win_service", true},
 		{"evidence.winservice.startTypeMatch", false, true, "win-service-config-drift", "win_service_cfg", false},
 		{"evidence.proxy.portOpen", false, true, "win-proxy-down", "win_proxy", true},
+		{"evidence.proxy.processRunning", false, true, "win-proxy-down", "win_proxy", true},
 		{"evidence.proxy.tailnetRouteHijacked", true, false, "win-proxy-down", "win_proxy", true},
 		{"evidence.proxy.runningAsService", false, true, "win-proxy-session-drift", "win_proxy_session", false},
 		{"evidence.winupdate.auPolicyMatch", false, true, "win-update-policy-drift", "win_update", false},
@@ -80,7 +92,7 @@ func TestWindowsHealthMappingsAndPaging(t *testing.T) {
 		"disk": false, "tailscale-relay": false,
 		"win-update-policy-drift": false, "win-reboot-pending": false,
 		"win-proxy-session-drift": false, "win-service-config-drift": false,
-		"win-nic-power-drift": false, "win-planned-reboot": false,
+		"win-service-warn": false, "win-nic-power-drift": false, "win-planned-reboot": false,
 		"win-nic-reset": false, "wsl-memory-high": false,
 		"ssh-unreachable": true, "win-service-failure": true, "win-proxy-down": true,
 		"win-nic-down": true, "win-unexpected-reboot": true, "win-wu-reboot": true, "wsl-failure": true,
@@ -130,16 +142,35 @@ func TestNormalizeSignalAddsHostLabels(t *testing.T) {
 }
 
 func TestProbeRequestAndDismissGroupsForHostSymptoms(t *testing.T) {
-	tests := []struct{ symptom, kind string }{
-		{"ssh-unreachable", "all"},
-		{"win-service-failure", "win_service"}, {"win-service-config-drift", "win_service_cfg"},
-		{"win-proxy-down", "win_proxy"}, {"win-proxy-session-drift", "win_proxy_session"},
-		{"win-update-policy-drift", "win_update"}, {"win-reboot-pending", "win_reboot_pending"},
-		{"win-nic-down", "win_nic"}, {"win-nic-power-drift", "win_nic_power"},
-		{"win-unexpected-reboot", "win_eventlog"}, {"win-wu-reboot", "win_eventlog"},
-		{"win-planned-reboot", "win_eventlog_planned"}, {"win-nic-reset", "win_eventlog_nic"},
-		{"wsl-failure", "wsl"}, {"wsl-memory-high", "wsl_memory"},
+	tests := []struct{ symptom, kind, group string }{
+		{"ssh-unreachable", "all", "ssh"},
+		{"win-service-failure", "win_service", "win_service"},
+		{"win-service-warn", "win_service", "win_service"},
+		{"win-service-config-drift", "win_service", "win_service_cfg"},
+		{"win-proxy-down", "win_proxy", "win_proxy"},
+		{"win-proxy-session-drift", "win_proxy", "win_proxy_session"},
+		{"win-update-policy-drift", "win_update", "win_update"},
+		{"win-reboot-pending", "win_update", "win_reboot_pending"},
+		{"win-nic-down", "win_nic", "win_nic"},
+		{"win-nic-power-drift", "win_nic", "win_nic_power"},
+		{"win-unexpected-reboot", "win_eventlog", "win_eventlog"},
+		{"win-wu-reboot", "win_eventlog", "win_eventlog"},
+		{"win-planned-reboot", "win_eventlog", "win_eventlog_planned"},
+		{"win-nic-reset", "win_eventlog", "win_eventlog_nic"},
+		{"wsl-failure", "wsl", "wsl"},
+		{"wsl-memory-high", "wsl", "wsl_memory"},
 	}
+	adapter := host.NewAdapter([]domain.HostTargetCfg{{
+		Name: "windows-edge", SSHHost: "user@100.64.0.10", OS: "windows",
+		Windows: &domain.WindowsHostCfg{
+			Services:     []domain.WinServiceCfg{{Name: "sshd", ExpectedStartType: "auto", Critical: true}},
+			UpdatePolicy: &domain.WinUpdatePolicyCfg{ExpectedAUOptions: 2},
+			Proxy:        &domain.WinProxyCfg{ProcessName: "verge-mihomo"},
+			NICPower:     &domain.WinNICPowerCfg{AdapterPattern: "Realtek*"},
+			EventLog:     &domain.WinEventLogCfg{LookbackMinutes: 60},
+			WSL:          &domain.WinWSLCfg{Distros: []string{"Ubuntu"}},
+		},
+	}}, stubHostRunner{})
 	for _, tc := range tests {
 		t.Run(tc.symptom, func(t *testing.T) {
 			incident := domain.Incident{Plane: domain.PlaneHost, PrimaryTargetRef: "windows-edge"}
@@ -148,12 +179,18 @@ func TestProbeRequestAndDismissGroupsForHostSymptoms(t *testing.T) {
 			if req.ProbeKind != tc.kind {
 				t.Errorf("probeRequest kind = %q, want %q", req.ProbeKind, tc.kind)
 			}
-			if tc.kind != "all" {
-				if !dismissHostGroup(req, tc.symptom, tc.kind) {
-					t.Errorf("dismissHostGroup rejected expected group %q", tc.kind)
-				}
-				if dismissHostGroup(req, tc.symptom, "unrelated") {
-					t.Error("dismissHostGroup accepted unrelated group")
+			if _, err := adapter.Probe(context.Background(), req); err != nil {
+				t.Errorf("host adapter rejected probeRequest(%s -> %s): %v", tc.symptom, req.ProbeKind, err)
+			}
+			if !dismissHostGroup(req, tc.symptom, tc.group) {
+				t.Errorf("dismissHostGroup(%q, %q, %q) = false", req.ProbeKind, tc.symptom, tc.group)
+			}
+			if dismissHostGroup(req, tc.symptom, "unrelated") {
+				t.Error("dismissHostGroup accepted unrelated group")
+			}
+			if tc.group != tc.kind && tc.kind != "all" {
+				if dismissHostGroup(req, tc.symptom, tc.kind) {
+					t.Errorf("dismissHostGroup(%q, %q, %q) should isolate sub-group %q", req.ProbeKind, tc.symptom, tc.kind, tc.group)
 				}
 			}
 			if tc.kind != "all" {
@@ -165,9 +202,16 @@ func TestProbeRequestAndDismissGroupsForHostSymptoms(t *testing.T) {
 		})
 	}
 	all := domain.ProbeRequest{Plane: domain.PlaneHost, ProbeKind: "all"}
+	if !dismissHostGroup(all, "ssh-unreachable", "ssh") {
+		t.Error("dismissHostGroup(all, ssh-unreachable, ssh) = false")
+	}
+	for _, excluded := range []string{"tailscale", "tailscale-path"} {
+		if dismissHostGroup(all, "ssh-unreachable", excluded) {
+			t.Errorf("dismissHostGroup(all, ssh-unreachable, %q) = true; must match ssh only", excluded)
+		}
+	}
 	for _, tc := range []struct{ symptom, group string }{
-		{"ssh-unreachable", "tailscale"}, {"ssh-unreachable", "tailscale-path"}, {"ssh-unreachable", "ssh"},
-		{"win-service-failure", "win_service"}, {"win-service-config-drift", "win_service_cfg"},
+		{"win-service-failure", "win_service"}, {"win-service-warn", "win_service"}, {"win-service-config-drift", "win_service_cfg"},
 		{"win-proxy-down", "win_proxy"}, {"win-proxy-session-drift", "win_proxy_session"},
 		{"win-update-policy-drift", "win_update"}, {"win-reboot-pending", "win_reboot_pending"},
 		{"win-nic-down", "win_nic"}, {"win-nic-power-drift", "win_nic_power"},
@@ -181,11 +225,69 @@ func TestProbeRequestAndDismissGroupsForHostSymptoms(t *testing.T) {
 	}
 }
 
+func TestScopedWindowsProbeReadsMatchingChildResourcesAndServiceExpectations(t *testing.T) {
+	req := domain.ProbeRequest{Plane: domain.PlaneHost, TargetRef: "win-edge", ProbeKind: "win_service"}
+	svcTarget := "host:win_service/win-edge/OptionalSvc"
+	otherKind := "host:win_proxy/win-edge/local-proxy"
+	otherHost := "host:win_service/other-host/OptionalSvc"
+	auth := domain.TrustAuthenticatedProbe
+
+	// Scoped win_service probe accepts win_service children on win-edge, rejects win_proxy and other hosts.
+	facts := []domain.EvidenceFact{
+		{Field: "evidence.winservice.state", Value: "stopped", SourceTrust: auth, Collector: "host", TargetRef: svcTarget},
+		{Field: "evidence.winservice.expectedRunning", Value: false, SourceTrust: auth, Collector: "host", TargetRef: svcTarget},
+		{Field: "evidence.proxy.portOpen", Value: false, SourceTrust: auth, Collector: "host", TargetRef: otherKind},
+		{Field: "evidence.winservice.state", Value: "stopped", SourceTrust: auth, Collector: "host", TargetRef: otherHost},
+	}
+	status, symptoms := classifyProbe(req, domain.ProbeResult{Facts: facts}, nil, 90)
+	if status != "healthy" || len(symptoms) != 0 {
+		t.Fatalf("expectedRunning=false stopped service = %q, %v; want healthy", status, symptoms)
+	}
+
+	// Non-critical stopped service emits non-paging win-service-warn.
+	nonCritical := []domain.EvidenceFact{
+		{Field: "evidence.winservice.state", Value: "stopped", SourceTrust: auth, Collector: "host", TargetRef: svcTarget},
+		{Field: "evidence.winservice.expectedRunning", Value: true, SourceTrust: auth, Collector: "host", TargetRef: svcTarget},
+		{Field: "evidence.winservice.critical", Value: false, SourceTrust: auth, Collector: "host", TargetRef: svcTarget},
+	}
+	status, symptoms = classifyProbe(req, domain.ProbeResult{Facts: nonCritical}, nil, 90)
+	if status != "degraded" || len(symptoms) != 1 || symptoms[0] != "win-service-warn" {
+		t.Fatalf("non-critical stopped service = %q, %v; want degraded [win-service-warn]", status, symptoms)
+	}
+
+	// Critical stopped service emits paging win-service-failure.
+	critical := []domain.EvidenceFact{
+		{Field: "evidence.winservice.state", Value: "stopped", SourceTrust: auth, Collector: "host", TargetRef: svcTarget},
+		{Field: "evidence.winservice.expectedRunning", Value: true, SourceTrust: auth, Collector: "host", TargetRef: svcTarget},
+		{Field: "evidence.winservice.critical", Value: true, SourceTrust: auth, Collector: "host", TargetRef: svcTarget},
+	}
+	status, symptoms = classifyProbe(req, domain.ProbeResult{Facts: critical}, nil, 90)
+	if status != "degraded" || len(symptoms) != 1 || symptoms[0] != "win-service-failure" {
+		t.Fatalf("critical stopped service = %q, %v; want degraded [win-service-failure]", status, symptoms)
+	}
+
+	// Untrusted or unavailable expectedRunning=false cannot suppress a stopped service.
+	for _, bad := range []domain.EvidenceFact{
+		{Field: "evidence.winservice.expectedRunning", Value: false, SourceTrust: domain.TrustUntrustedText, Collector: "host", TargetRef: svcTarget},
+		{Field: "evidence.winservice.expectedRunning", Value: false, Unavailable: true, SourceTrust: auth, Collector: "host", TargetRef: svcTarget},
+	} {
+		status, symptoms = classifyProbe(req, domain.ProbeResult{Facts: []domain.EvidenceFact{
+			{Field: "evidence.winservice.state", Value: "stopped", SourceTrust: auth, Collector: "host", TargetRef: svcTarget},
+			bad,
+		}}, nil, 90)
+		if status != "degraded" || len(symptoms) != 1 || symptoms[0] != "win-service-failure" {
+			t.Fatalf("untrusted/unavailable expectedRunning masked failure: %q, %v", status, symptoms)
+		}
+	}
+}
+
 func TestDiagnosisPriorityFailedWindowsFactsPrecedeHealthySiblings(t *testing.T) {
 	pairs := []struct{ failed, healthy domain.EvidenceFact }{
 		{domain.EvidenceFact{Field: "evidence.ssh.reachable", Value: false}, domain.EvidenceFact{Field: "evidence.ssh.reachable", Value: true}},
 		{domain.EvidenceFact{Field: "evidence.winservice.state", Value: "stopped"}, domain.EvidenceFact{Field: "evidence.winservice.state", Value: "running"}},
+		{domain.EvidenceFact{Field: "evidence.winservice.startTypeMatch", Value: false}, domain.EvidenceFact{Field: "evidence.winservice.startTypeMatch", Value: true}},
 		{domain.EvidenceFact{Field: "evidence.proxy.portOpen", Value: false}, domain.EvidenceFact{Field: "evidence.proxy.portOpen", Value: true}},
+		{domain.EvidenceFact{Field: "evidence.proxy.processRunning", Value: false}, domain.EvidenceFact{Field: "evidence.proxy.processRunning", Value: true}},
 		{domain.EvidenceFact{Field: "evidence.proxy.tailnetRouteHijacked", Value: true}, domain.EvidenceFact{Field: "evidence.proxy.tailnetRouteHijacked", Value: false}},
 		{domain.EvidenceFact{Field: "evidence.winnic.linkUp", Value: false}, domain.EvidenceFact{Field: "evidence.winnic.linkUp", Value: true}},
 		{domain.EvidenceFact{Field: "evidence.winnic.policyCompliant", Value: false}, domain.EvidenceFact{Field: "evidence.winnic.policyCompliant", Value: true}},

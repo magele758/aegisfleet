@@ -114,8 +114,8 @@ func (c *ControlPlane) sweep(ctx context.Context, ingestFaults bool) (ProbeSumma
 func isNonPagingSymptom(symptom string) bool {
 	switch symptom {
 	case "disk", "tailscale-relay", "win-update-policy-drift", "win-reboot-pending",
-		"win-proxy-session-drift", "win-service-config-drift", "win-nic-power-drift",
-		"win-planned-reboot", "win-nic-reset", "wsl-memory-high":
+		"win-proxy-session-drift", "win-service-config-drift", "win-service-warn",
+		"win-nic-power-drift", "win-planned-reboot", "win-nic-reset", "wsl-memory-high":
 		return true
 	default:
 		return false
@@ -273,35 +273,21 @@ func (c *ControlPlane) probeRequest(inc domain.Incident, j incidentJournal) doma
 		req.ProbeKind = "gpu"
 	} else {
 		switch j.symptom {
-		case "win-service-failure":
+		case "win-service-failure", "win-service-config-drift", "win-service-warn":
 			req.ProbeKind = "win_service"
-		case "win-service-config-drift":
-			req.ProbeKind = "win_service_cfg"
-		case "win-proxy-down":
+		case "win-proxy-down", "win-proxy-session-drift":
 			req.ProbeKind = "win_proxy"
-		case "win-proxy-session-drift":
-			req.ProbeKind = "win_proxy_session"
-		case "win-update-policy-drift":
+		case "win-update-policy-drift", "win-reboot-pending":
 			req.ProbeKind = "win_update"
-		case "win-reboot-pending":
-			req.ProbeKind = "win_reboot_pending"
-		case "win-nic-down":
+		case "win-nic-down", "win-nic-power-drift":
 			req.ProbeKind = "win_nic"
-		case "win-nic-power-drift":
-			req.ProbeKind = "win_nic_power"
-		case "win-unexpected-reboot", "win-wu-reboot":
+		case "win-unexpected-reboot", "win-wu-reboot", "win-planned-reboot", "win-nic-reset":
 			req.ProbeKind = "win_eventlog"
-		case "win-planned-reboot":
-			req.ProbeKind = "win_eventlog_planned"
-		case "win-nic-reset":
-			req.ProbeKind = "win_eventlog_nic"
-		case "wsl-failure":
+		case "wsl-failure", "wsl-memory-high":
 			req.ProbeKind = "wsl"
-		case "wsl-memory-high":
-			req.ProbeKind = "wsl_memory"
 		}
 	}
-	for _, kind := range []string{"systemd", "tunnel", "docker", "launchd", "win_service", "win_service_cfg", "win_proxy", "win_proxy_session", "win_update", "win_reboot_pending", "win_nic", "win_nic_power", "win_eventlog", "win_eventlog_planned", "win_eventlog_nic", "wsl", "wsl_memory"} {
+	for _, kind := range []string{"systemd", "tunnel", "docker", "launchd", "win_service", "win_proxy", "win_update", "win_nic", "win_eventlog", "wsl"} {
 		if strings.HasPrefix(req.TargetRef, "host:"+kind+"/") {
 			req.ProbeKind = kind
 			break
@@ -380,7 +366,7 @@ func diagnosisPriority(f domain.EvidenceFact) int {
 		return 0
 	}
 	switch f.Field {
-	case "evidence.tunnel.portOpen", "evidence.tailscale.selfOnline", "evidence.ssh.reachable", "evidence.proxy.portOpen", "evidence.winnic.linkUp", "evidence.winnic.policyCompliant":
+	case "evidence.tunnel.portOpen", "evidence.tailscale.selfOnline", "evidence.ssh.reachable", "evidence.winservice.startTypeMatch", "evidence.proxy.portOpen", "evidence.proxy.processRunning", "evidence.winnic.linkUp", "evidence.winnic.policyCompliant":
 		if value, ok := f.Value.(bool); ok && !value {
 			return 1
 		}
