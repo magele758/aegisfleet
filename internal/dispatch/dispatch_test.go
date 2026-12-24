@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -642,6 +643,189 @@ func TestFeishuDispatcherLogsRedactWebhookPathAndToken(t *testing.T) {
 
 		if got := sanitizeNetErr(nil, exactURL); got != "" {
 			t.Fatalf("nil error = %q, want empty", got)
+		}
+	})
+}
+
+func TestFeishuDispatcherLogsRedactWebhookQuerySecrets(t *testing.T) {
+	card := BuildIncidentCard(sampleIncident(), nil, "probe")
+
+	t.Run("rejection echoes bare query parameter token", func(t *testing.T) {
+		const secret = "secretQueryToken999"
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"code":19024,"msg":"invalid secretQueryToken999"}`)
+		}))
+		defer srv.Close()
+
+		var logs strings.Builder
+		d := &FeishuDispatcher{
+			WebhookURL: srv.URL + "/hook?token=" + secret,
+			Logf: func(format string, args ...any) {
+				logs.WriteString(fmt.Sprintf(format, args...))
+				logs.WriteByte('\n')
+			},
+		}
+		err := d.Send(context.Background(), card)
+		if err == nil {
+			t.Fatal("expected rejection error")
+		}
+		rendered := logs.String()
+		if !strings.Contains(rendered, "feishu dispatch rejected") || !strings.Contains(rendered, "code=19024") {
+			t.Fatalf("unexpected log output: %q", rendered)
+		}
+		if strings.Contains(rendered, secret) {
+			t.Fatalf("query token leaked in rejection log: %q", rendered)
+		}
+		if strings.Contains(err.Error(), secret) {
+			t.Fatalf("query token leaked in rejection error: %v", err)
+		}
+		if !strings.Contains(rendered, "msg=invalid ***") {
+			t.Fatalf("expected redacted message in rejection log, got: %q", rendered)
+		}
+	})
+
+	t.Run("rejection redacts decoded, query-escaped, path-escaped, and raw query forms", func(t *testing.T) {
+		const decoded = "secret token/999+xyz"
+		queryEscaped := url.QueryEscape(decoded)
+		pathEscaped := url.PathEscape(decoded)
+		rawLowercase := "secret%2ftoken%20999"
+
+		cases := []struct {
+			name    string
+			query   string
+			echoMsg string
+			banned  []string
+		}{
+			{
+				name:    "decoded value",
+				query:   "env=prod&token=" + queryEscaped,
+				echoMsg: "invalid " + decoded,
+				banned:  []string{decoded, "999+xyz"},
+			},
+			{
+				name:    "query-escaped value",
+				query:   "env=prod&token=" + queryEscaped,
+				echoMsg: "invalid " + queryEscaped,
+				banned:  []string{queryEscaped, "999%2Bxyz"},
+			},
+			{
+				name:    "path-escaped value",
+				query:   "env=prod&token=" + queryEscaped,
+				echoMsg: "invalid " + pathEscaped,
+				banned:  []string{pathEscaped, "999+xyz"},
+			},
+			{
+				name:    "raw key=val and &key=val pair",
+				query:   "env=prod&token=secretQueryToken999&v=1",
+				echoMsg: "bad &token=secretQueryToken999 and token=secretQueryToken999",
+				banned:  []string{"secretQueryToken999"},
+			},
+			{
+				name:    "raw lowercase percent escape",
+				query:   "env=prod&token=" + rawLowercase,
+				echoMsg: "bad " + rawLowercase + " and secret/token 999",
+				banned:  []string{rawLowercase, "secret/token 999"},
+			},
+			{
+				name:    "truncation boundary",
+				query:   "token=secretQueryToken999",
+				echoMsg: strings.Repeat("x", 115) + "secretQueryToken999",
+				banned:  []string{"secretQueryToken999", "secre"},
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				body, err := json.Marshal(map[string]any{"code": 19024, "msg": tc.echoMsg})
+				if err != nil {
+					t.Fatal(err)
+				}
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = w.Write(body)
+				}))
+				defer srv.Close()
+
+				var logs strings.Builder
+				d := &FeishuDispatcher{
+					WebhookURL: srv.URL + "/hook?" + tc.query,
+					Logf: func(format string, args ...any) {
+						logs.WriteString(fmt.Sprintf(format, args...))
+						logs.WriteByte('\n')
+					},
+				}
+				if err := d.Send(context.Background(), card); err == nil {
+					t.Fatal("expected rejection error")
+				}
+				rendered := logs.String()
+				for _, b := range tc.banned {
+					if strings.Contains(rendered, b) {
+						t.Fatalf("leaked %q in rejection log: %q", b, rendered)
+					}
+				}
+				if !strings.Contains(rendered, "***") {
+					t.Fatalf("expected redaction marker in log: %q", rendered)
+				}
+			})
+		}
+	})
+
+	t.Run("sanitizeNetErr handles query edge cases and length thresholds", func(t *testing.T) {
+		if got := sanitizeNetErr(errors.New("invalid secretQueryToken999"), "https://example.invalid/hook?token=secretQueryToken999"); got != "invalid ***" {
+			t.Fatalf("got %q, want %q", got, "invalid ***")
+		}
+
+		// Overlapping query secrets redact longest-first deterministically.
+		gotOverlap := sanitizeNetErr(
+			errors.New("invalid secretToken999 and secretToken"),
+			"https://example.invalid/hook?a=secretToken&b=secretToken999",
+		)
+		if gotOverlap != "invalid *** and ***" {
+			t.Fatalf("overlapping secrets leaked: %q", gotOverlap)
+		}
+
+		// Query value containing the webhook path must not be split by path replacement.
+		gotPathInVal := sanitizeNetErr(
+			errors.New("invalid my/hook/secret999"),
+			"https://example.invalid/hook?token=my/hook/secret999",
+		)
+		if gotPathInVal != "invalid ***" {
+			t.Fatalf("path inside query value leaked: %q", gotPathInVal)
+		}
+
+		// Multiple values under the same query key are all redacted.
+		gotMulti := sanitizeNetErr(
+			errors.New("first=secretFirst111 second=secretSecond222"),
+			"https://example.invalid/hook?token=secretFirst111&token=secretSecond222",
+		)
+		if strings.Contains(gotMulti, "secretFirst111") || strings.Contains(gotMulti, "secretSecond222") {
+			t.Fatalf("multi-value query secret leaked: %q", gotMulti)
+		}
+
+		// Malformed or semicolon-delimited query strings fall back to raw pair redaction.
+		gotSemicolon := sanitizeNetErr(
+			errors.New("invalid secretQueryToken999 and secret%ZZtoken999"),
+			"https://example.invalid/hook?a=1;token=secretQueryToken999&bad=secret%ZZtoken999",
+		)
+		if strings.Contains(gotSemicolon, "secretQueryToken999") || strings.Contains(gotSemicolon, "secret%ZZtoken999") {
+			t.Fatalf("fallback query secret leaked: %q", gotSemicolon)
+		}
+
+		// Minimum bare length (8) is respected for query values, while raw key=val (>=8) is still redacted.
+		shortQueryURL := "https://example.invalid/hook?env=prod&token=tok1234"
+		gotShort := sanitizeNetErr(errors.New("bare tok1234 and token=tok1234"), shortQueryURL)
+		if !strings.Contains(gotShort, "bare tok1234") {
+			t.Fatalf("short query value (<8) should not be redacted bare: %q", gotShort)
+		}
+		if strings.Contains(gotShort, "token=tok1234") {
+			t.Fatalf("raw key=val pair should still be redacted: %q", gotShort)
+		}
+
+		exactQueryURL := "https://example.invalid/hook?env=prod&token=tok12345"
+		gotExact := sanitizeNetErr(errors.New("bare tok12345"), exactQueryURL)
+		if gotExact != "bare ***" {
+			t.Fatalf("8-char query value must be redacted bare, got: %q", gotExact)
 		}
 	})
 }

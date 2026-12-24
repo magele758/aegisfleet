@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"sort"
 	"strings"
 	"time"
 
@@ -354,6 +355,11 @@ func redactWebhook(raw string) string {
 	return scheme + "://" + u.Host + "/***"
 }
 
+type redactRule struct {
+	old  string
+	repl string
+}
+
 func sanitizeNetErr(err error, rawURL string) string {
 	if err == nil {
 		return ""
@@ -362,6 +368,35 @@ func sanitizeNetErr(err error, rawURL string) string {
 	if rawURL != "" {
 		msg = strings.ReplaceAll(msg, rawURL, redactWebhook(rawURL))
 	}
+
+	var rules []redactRule
+	seen := make(map[string]struct{})
+	addRule := func(old, repl string) {
+		if old == "" {
+			return
+		}
+		if _, ok := seen[old]; ok {
+			return
+		}
+		seen[old] = struct{}{}
+		rules = append(rules, redactRule{old: old, repl: repl})
+	}
+	addSecret := func(s string) {
+		if len(s) >= 8 {
+			addRule(s, "***")
+		}
+	}
+	addSecretVariants := func(v string) {
+		if len(v) < 8 {
+			return
+		}
+		addRule(v, "***")
+		addRule(url.QueryEscape(v), "***")
+		addRule(url.PathEscape(v), "***")
+	}
+
+	var queryVals url.Values
+	rawQuery := ""
 	if u, parseErr := url.Parse(rawURL); parseErr == nil {
 		for _, p := range []string{
 			u.Path,
@@ -370,25 +405,69 @@ func sanitizeNetErr(err error, rawURL string) string {
 			strings.TrimRight(u.EscapedPath(), "/"),
 		} {
 			if p != "" && p != "/" {
-				msg = strings.ReplaceAll(msg, p, "/***")
+				addRule(p, "/***")
 			}
 		}
 		for _, seg := range []string{lastPathSegment(u.Path), lastPathSegment(u.EscapedPath())} {
-			if len(seg) >= 8 {
-				msg = strings.ReplaceAll(msg, seg, "***")
-			}
+			addSecret(seg)
 		}
-		if u.RawQuery != "" {
-			msg = strings.ReplaceAll(msg, "?"+u.RawQuery, "")
-			if len(u.RawQuery) >= 8 {
-				msg = strings.ReplaceAll(msg, u.RawQuery, "***")
-			}
+		rawQuery = u.RawQuery
+		if rawQuery != "" {
+			queryVals = u.Query()
 		}
 		if u.User != nil {
-			if pwd, ok := u.User.Password(); ok && len(pwd) >= 8 {
-				msg = strings.ReplaceAll(msg, pwd, "***")
+			if pwd, ok := u.User.Password(); ok {
+				addSecretVariants(pwd)
 			}
 		}
+	} else if idx := strings.IndexByte(rawURL, '?'); idx >= 0 {
+		q := rawURL[idx+1:]
+		if frag := strings.IndexByte(q, '#'); frag >= 0 {
+			q = q[:frag]
+		}
+		rawQuery = q
+		if rawQuery != "" {
+			queryVals, _ = url.ParseQuery(rawQuery)
+		}
+	}
+
+	if rawQuery != "" {
+		addRule("?"+rawQuery, "")
+		addSecret(rawQuery)
+		for _, values := range queryVals {
+			for _, v := range values {
+				addSecretVariants(v)
+			}
+		}
+		for _, part := range strings.FieldsFunc(rawQuery, func(r rune) bool { return r == '&' || r == ';' }) {
+			if _, rawVal, hasEq := strings.Cut(part, "="); hasEq {
+				if rawVal != "" {
+					if len(part) >= 8 {
+						addRule("&"+part, "***")
+						addRule(part, "***")
+					}
+					addSecret(rawVal)
+					if unescaped, unescErr := url.QueryUnescape(rawVal); unescErr == nil {
+						addSecretVariants(unescaped)
+					}
+				}
+			} else {
+				addSecret(part)
+				if unescaped, unescErr := url.QueryUnescape(part); unescErr == nil {
+					addSecretVariants(unescaped)
+				}
+			}
+		}
+	}
+
+	sort.Slice(rules, func(i, j int) bool {
+		if len(rules[i].old) != len(rules[j].old) {
+			return len(rules[i].old) > len(rules[j].old)
+		}
+		return rules[i].old < rules[j].old
+	})
+	for _, r := range rules {
+		msg = strings.ReplaceAll(msg, r.old, r.repl)
 	}
 	return msg
 }
