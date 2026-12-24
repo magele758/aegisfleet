@@ -143,6 +143,42 @@ func factHealth(f domain.EvidenceFact, diskWarn float64) healthSample {
 			return healthSample{"tailscale-path", "tailscale-relay", true, true}
 		}
 		// Path is optional when an online peer is idle.
+	case "evidence.ssh.reachable":
+		return healthSample{"ssh", "ssh-unreachable", boolean, flag}
+	case "evidence.winservice.state":
+		return healthSample{"win_service", "win-service-failure", text && state != "", state == "running"}
+	case "evidence.winservice.startTypeMatch":
+		return healthSample{"win_service_cfg", "win-service-config-drift", boolean, flag}
+	case "evidence.proxy.portOpen":
+		return healthSample{"win_proxy", "win-proxy-down", boolean, flag}
+	case "evidence.proxy.tailnetRouteHijacked":
+		return healthSample{"win_proxy", "win-proxy-down", boolean, !flag}
+	case "evidence.proxy.runningAsService":
+		return healthSample{"win_proxy_session", "win-proxy-session-drift", boolean, flag}
+	case "evidence.winupdate.auPolicyMatch":
+		return healthSample{"win_update", "win-update-policy-drift", boolean, flag}
+	case "evidence.winupdate.orchestratorRebootEnabled":
+		return healthSample{"win_update", "win-update-policy-drift", boolean, !flag}
+	case "evidence.winupdate.rebootPending":
+		return healthSample{"win_reboot_pending", "win-reboot-pending", boolean, !flag}
+	case "evidence.winnic.linkUp":
+		return healthSample{"win_nic", "win-nic-down", boolean, flag}
+	case "evidence.winnic.policyCompliant":
+		return healthSample{"win_nic_power", "win-nic-power-drift", boolean, flag}
+	case "evidence.winnic.eeeEnabled", "evidence.winnic.pnpPowerSavingEnabled":
+		return healthSample{"win_nic_power", "win-nic-power-drift", boolean, !flag}
+	case "evidence.winevent.unexpectedShutdownCount":
+		return healthSample{"win_eventlog", "win-unexpected-reboot", number && num >= 0, num == 0}
+	case "evidence.winevent.wuRebootDetected":
+		return healthSample{"win_eventlog", "win-wu-reboot", boolean, !flag}
+	case "evidence.winevent.plannedRebootCount":
+		return healthSample{"win_eventlog_planned", "win-planned-reboot", number && num >= 0, num == 0}
+	case "evidence.winevent.nicResetCount":
+		return healthSample{"win_eventlog_nic", "win-nic-reset", number && num >= 0, num == 0}
+	case "evidence.wsl.distroState":
+		return healthSample{"wsl", "wsl-failure", text && state != "", state == "running"}
+	case "evidence.wsl.memoryExceeded":
+		return healthSample{"wsl_memory", "wsl-memory-high", boolean, !flag}
 	case "evidence.gpu.visible", "evidence.gpu.portOpen":
 		return healthSample{"gpu", "gpu-failure", boolean, flag}
 	case "evidence.gpu.hardwareXid":
@@ -374,6 +410,8 @@ func dismissHostGroup(req domain.ProbeRequest, symptom, group string) bool {
 	switch {
 	case strings.Contains(symptom, "disk") || strings.Contains(symptom, "inode"):
 		return group == "disk"
+	case strings.Contains(symptom, "ssh-unreachable"):
+		return group == "ssh" || group == "tailscale" || group == "tailscale-path"
 	case strings.Contains(symptom, "tailscale") || strings.Contains(symptom, "reachab"):
 		return group == "tailscale" || group == "tailscale-path"
 	case strings.Contains(symptom, "gpu") || strings.Contains(symptom, "nvml"):
@@ -388,6 +426,34 @@ func dismissHostGroup(req domain.ProbeRequest, symptom, group string) bool {
 		return group == "docker"
 	case strings.Contains(symptom, "launchd"):
 		return group == "launchd"
+	case strings.Contains(symptom, "ssh-unreachable"):
+		return group == "ssh" || group == "tailscale" || group == "tailscale-path"
+	case strings.Contains(symptom, "win-service-config-drift"):
+		return group == "win_service_cfg"
+	case strings.Contains(symptom, "win-service"):
+		return group == "win_service"
+	case strings.Contains(symptom, "win-proxy-session-drift"):
+		return group == "win_proxy_session"
+	case strings.Contains(symptom, "win-proxy"):
+		return group == "win_proxy"
+	case strings.Contains(symptom, "win-update-policy-drift"):
+		return group == "win_update"
+	case strings.Contains(symptom, "win-reboot-pending"):
+		return group == "win_reboot_pending"
+	case strings.Contains(symptom, "win-nic-power-drift"):
+		return group == "win_nic_power"
+	case strings.Contains(symptom, "win-nic-down"):
+		return group == "win_nic"
+	case strings.Contains(symptom, "win-planned-reboot"):
+		return group == "win_eventlog_planned"
+	case strings.Contains(symptom, "win-nic-reset"):
+		return group == "win_eventlog_nic"
+	case strings.Contains(symptom, "win-unexpected-reboot"), strings.Contains(symptom, "win-wu-reboot"):
+		return group == "win_eventlog"
+	case strings.Contains(symptom, "wsl-memory-high"):
+		return group == "wsl_memory"
+	case strings.Contains(symptom, "wsl-failure"):
+		return group == "wsl"
 	case strings.Contains(symptom, "service") || strings.Contains(symptom, "workload"):
 		return group == "systemd" || group == "docker" || group == "launchd"
 	}

@@ -67,7 +67,7 @@ func (c *ControlPlane) sweep(ctx context.Context, ingestFaults bool) (ProbeSumma
 			return
 		}
 		for _, symptom := range symptoms {
-			visible := symptom != "disk" && symptom != "tailscale-relay"
+			visible := !isNonPagingSymptom(symptom)
 			severity := "page"
 			if !visible {
 				severity = "warn"
@@ -111,6 +111,17 @@ func (c *ControlPlane) sweep(ctx context.Context, ingestFaults bool) (ProbeSumma
 	return summary, errors.Join(append(failures, ctx.Err())...)
 }
 
+func isNonPagingSymptom(symptom string) bool {
+	switch symptom {
+	case "disk", "tailscale-relay", "win-update-policy-drift", "win-reboot-pending",
+		"win-proxy-session-drift", "win-service-config-drift", "win-nic-power-drift",
+		"win-planned-reboot", "win-nic-reset", "wsl-memory-high":
+		return true
+	default:
+		return false
+	}
+}
+
 func mergeHealth(current, sample string) string {
 	if current == "degraded" || sample == "degraded" {
 		return "degraded"
@@ -132,6 +143,15 @@ func (c *ControlPlane) normalizeSignal(sig domain.SignalEnvelope) domain.SignalE
 	sig.SymptomClass = strings.ToLower(sig.SymptomClass)
 	if sig.Plane == domain.PlaneHost {
 		if h := c.hostConfig(sig.TargetRef); h != nil {
+			if sig.Labels == nil {
+				sig.Labels = make(map[string]string, 2)
+			}
+			if h.OS != "" {
+				sig.Labels["os"] = h.OS
+			}
+			if h.Role != "" {
+				sig.Labels["role"] = h.Role
+			}
 			if !strings.HasPrefix(sig.TargetRef, "host:") || strings.HasPrefix(sig.TargetRef, "host:host/") {
 				sig.TargetRef = h.Name
 			}
@@ -241,6 +261,8 @@ func (c *ControlPlane) probeRequest(inc domain.Incident, j incidentJournal) doma
 	req.ProbeKind = "all"
 	if strings.HasPrefix(j.symptom, "disk") {
 		req.ProbeKind = "disk"
+	} else if strings.HasPrefix(j.symptom, "ssh-unreachable") {
+		req.ProbeKind = "all"
 	} else if strings.HasPrefix(j.symptom, "tailscale") {
 		req.ProbeKind = "tailscale"
 	} else if strings.HasPrefix(j.symptom, "container") || strings.HasPrefix(j.symptom, "docker") {
@@ -249,8 +271,37 @@ func (c *ControlPlane) probeRequest(inc domain.Incident, j incidentJournal) doma
 		req.ProbeKind = "launchd"
 	} else if strings.HasPrefix(j.symptom, "gpu") {
 		req.ProbeKind = "gpu"
+	} else {
+		switch j.symptom {
+		case "win-service-failure":
+			req.ProbeKind = "win_service"
+		case "win-service-config-drift":
+			req.ProbeKind = "win_service_cfg"
+		case "win-proxy-down":
+			req.ProbeKind = "win_proxy"
+		case "win-proxy-session-drift":
+			req.ProbeKind = "win_proxy_session"
+		case "win-update-policy-drift":
+			req.ProbeKind = "win_update"
+		case "win-reboot-pending":
+			req.ProbeKind = "win_reboot_pending"
+		case "win-nic-down":
+			req.ProbeKind = "win_nic"
+		case "win-nic-power-drift":
+			req.ProbeKind = "win_nic_power"
+		case "win-unexpected-reboot", "win-wu-reboot":
+			req.ProbeKind = "win_eventlog"
+		case "win-planned-reboot":
+			req.ProbeKind = "win_eventlog_planned"
+		case "win-nic-reset":
+			req.ProbeKind = "win_eventlog_nic"
+		case "wsl-failure":
+			req.ProbeKind = "wsl"
+		case "wsl-memory-high":
+			req.ProbeKind = "wsl_memory"
+		}
 	}
-	for _, kind := range []string{"systemd", "tunnel", "docker", "launchd"} {
+	for _, kind := range []string{"systemd", "tunnel", "docker", "launchd", "win_service", "win_service_cfg", "win_proxy", "win_proxy_session", "win_update", "win_reboot_pending", "win_nic", "win_nic_power", "win_eventlog", "win_eventlog_planned", "win_eventlog_nic", "wsl", "wsl_memory"} {
 		if strings.HasPrefix(req.TargetRef, "host:"+kind+"/") {
 			req.ProbeKind = kind
 			break
@@ -325,9 +376,24 @@ func normalizeFacts(req domain.ProbeRequest, result domain.ProbeResult) domain.P
 }
 
 func diagnosisPriority(f domain.EvidenceFact) int {
+	if f.Unavailable {
+		return 0
+	}
 	switch f.Field {
-	case "evidence.tunnel.portOpen", "evidence.tailscale.selfOnline":
+	case "evidence.tunnel.portOpen", "evidence.tailscale.selfOnline", "evidence.ssh.reachable", "evidence.proxy.portOpen", "evidence.winnic.linkUp", "evidence.winnic.policyCompliant":
 		if value, ok := f.Value.(bool); ok && !value {
+			return 1
+		}
+	case "evidence.proxy.tailnetRouteHijacked", "evidence.winevent.wuRebootDetected":
+		if value, ok := f.Value.(bool); ok && value {
+			return 1
+		}
+	case "evidence.winservice.state", "evidence.wsl.distroState":
+		if value, ok := f.Value.(string); ok && value != "running" {
+			return 1
+		}
+	case "evidence.winevent.unexpectedShutdownCount":
+		if value, ok := healthNumber(f.Value); ok && value > 0 {
 			return 1
 		}
 	case "evidence.systemd.unitState", "evidence.docker.state":
