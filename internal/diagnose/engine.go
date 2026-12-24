@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/magele758/aegisfleet/internal/domain"
 )
@@ -1606,6 +1607,8 @@ func isNamespacedK8sProbeKind(kind string) bool {
 	}
 }
 
+const maxWindowsParamLen = 256
+
 var allowedProbeParamKeys = map[string]bool{
 	"namespace": true,
 	"pod":       true,
@@ -1661,8 +1664,13 @@ func isAllowedProbeParamValue(key, value string) bool {
 	if value == "" || strings.TrimSpace(value) != value {
 		return false
 	}
-	if key == "pod" {
+	switch key {
+	case "pod":
 		return isValidK8sDNSSubdomain(value)
+	case "service", "distro":
+		return isValidWindowsParamValue(value, false)
+	case "adapter":
+		return isValidWindowsParamValue(value, true)
 	}
 	if len(value) > maxIdentifierLen {
 		return false
@@ -1683,6 +1691,24 @@ func isAllowedProbeParamValue(key, value string) bool {
 		if !ok {
 			return false
 		}
+	}
+	return true
+}
+
+// isValidWindowsParamValue mirrors validWindowsValue in internal/adapter/host/windows.go.
+// The caller has already rejected empty and untrimmed values.
+func isValidWindowsParamValue(value string, pattern bool) bool {
+	if len(value) > maxWindowsParamLen || !utf8.ValidString(value) {
+		return false
+	}
+	for _, char := range value {
+		if unicode.IsLetter(char) || unicode.IsNumber(char) || strings.ContainsRune(" ._@-", char) {
+			continue
+		}
+		if pattern && (char == '*' || char == '?') {
+			continue
+		}
+		return false
 	}
 	return true
 }

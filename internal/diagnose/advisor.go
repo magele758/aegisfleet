@@ -37,6 +37,7 @@ const (
 	maxAdvisorResponseBytes = 1 << 20
 	maxStructuredStringRune = 64
 	maxIdentifierLen        = 128
+	maxHostTargetRefLen     = 512 // host:<kind>/<scope>/<path-escaped Windows service or NIC name>
 	maxK8sDNSLabelRune      = 63
 	maxK8sDNSSubdomainRune  = 253
 	maxK8sScopedRefRune     = maxK8sDNSLabelRune + 1 + maxK8sDNSSubdomainRune // 317
@@ -358,6 +359,8 @@ func buildRegisteredFactSchemas() map[string]factFieldSchema {
 		"evidence.winservice.state":                    winServiceStateSchema,
 		"evidence.winservice.startType":                winServiceStartTypeSchema,
 		"evidence.winservice.startTypeMatch":           boolean,
+		"evidence.winservice.expectedRunning":          boolean,
+		"evidence.winservice.critical":                 boolean,
 		"evidence.winupdate.auOptions":                 num,
 		"evidence.winupdate.auPolicyMatch":             boolean,
 		"evidence.winupdate.noAutoRebootLoggedOn":      boolean,
@@ -588,7 +591,7 @@ func isSafeTargetRefMetadata(s string) bool {
 	if strings.TrimSpace(s) != s {
 		return false
 	}
-	if len(s) <= maxIdentifierLen {
+	if len(s) <= maxIdentifierLen || (strings.HasPrefix(s, "host:") && len(s) <= maxHostTargetRefLen) {
 		return hasOnlySafeTargetRefChars(s)
 	}
 	// Allow valid Kubernetes scoped/container/canonical TargetRefs whose DNS subdomain names

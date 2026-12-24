@@ -2721,7 +2721,7 @@ func TestP01_ClusterTargetRefNamespaceLock(t *testing.T) {
 			{
 				FactID: "il3", Field: "evidence.launchd.state", Value: "running",
 				SourceTrust: domain.TrustAuthenticatedProbe, Collector: "host",
-				TargetRef: "host:" + strings.Repeat("a", 150), ObservedAt: t0,
+				TargetRef: "host:" + strings.Repeat("a", 512), ObservedAt: t0,
 			},
 			{
 				FactID: "il4", Field: "k8s.pod.pending", Value: "payments/api-0",
@@ -3591,6 +3591,83 @@ func TestWindowsR0FactSchemasAndProbeKinds(t *testing.T) {
 	for _, want := range []string{"win_service", "win_proxy", "win_update", "win_nic", "win_eventlog", "wsl"} {
 		if !have[want] {
 			t.Fatalf("allowedProbeKindsForPlane(PlaneHost) missing %q, got %v", want, kinds)
+		}
+	}
+}
+
+func TestWindowsServiceExpectationFactsAdmitted(t *testing.T) {
+	facts := []domain.EvidenceFact{
+		authFact("w-expected", "evidence.winservice.expectedRunning", true, "sha256:w-expected"),
+		authFact("w-critical", "evidence.winservice.critical", false, "sha256:w-critical"),
+	}
+	if sanitized, _ := SanitizeFactsForAdvisor(facts, nil); len(sanitized) != len(facts) {
+		t.Fatalf("expected both winservice expectation booleans admitted, got %+v", sanitized)
+	}
+	bad := []domain.EvidenceFact{
+		authFact("w-bad", "evidence.winservice.critical", "true", "sha256:w-bad"),
+	}
+	if sanitized, _ := SanitizeFactsForAdvisor(bad, nil); len(sanitized) != 0 {
+		t.Fatalf("expected non-boolean expectation fact dropped, got %+v", sanitized)
+	}
+}
+
+func TestWindowsProbeParamValidation(t *testing.T) {
+	cases := []struct {
+		key, value string
+		ok         bool
+	}{
+		{"service", "Clash Verge Service", true},
+		{"service", "远程 服务_1.0@x-y", true},
+		{"adapter", "Realtek Gaming*", true},
+		{"adapter", "以太网 ?", true},
+		{"distro", "Ubuntu 24.04", true},
+		{"service", strings.Repeat("a", 256), true},
+		{"service", strings.Repeat("a", 257), false},
+		{"service", "Clash*", false},
+		{"distro", "Ubuntu?", false},
+		{"service", " padded", false},
+		{"service", "padded ", false},
+		{"service", "bad\xffutf8", false},
+		{"unit", "has space", false},
+		{"label", "服务", false},
+		{"container", "a*", false},
+		{"unit", strings.Repeat("a", 129), false},
+	}
+	for _, key := range []string{"service", "adapter", "distro"} {
+		for _, bad := range []string{"a|b", "a;b", "a'b", `a"b`, "a$b", "a`b", "a\nb", "a\rb", "a\tb", "a\x00b", "a\u00a0b"} {
+			cases = append(cases, struct {
+				key, value string
+				ok         bool
+			}{key, bad, false})
+		}
+	}
+	for _, tc := range cases {
+		msg := probeParamsViolation(domain.PlaneHost, "win_service", map[string]string{tc.key: tc.value}, k8sNamespaceLock{})
+		if (msg == "") != tc.ok {
+			t.Errorf("param %s=%q: ok=%v, violation=%q", tc.key, tc.value, tc.ok, msg)
+		}
+	}
+}
+
+func TestSanitizeFactsHostTargetRefLengthLimit(t *testing.T) {
+	sized := func(prefix string, n int) string { return prefix + strings.Repeat("a", n-len(prefix)) }
+	cases := []struct {
+		name, ref string
+		ok        bool
+	}{
+		{"host 200 bytes", sized("host:win_service/win-node/", 200), true},
+		{"host 512 bytes", sized("host:win_service/win-node/", 512), true},
+		{"host 513 bytes", sized("host:win_service/win-node/", 513), false},
+		{"host unsafe char", sized("host:win_service/win-node/", 199) + "|", false},
+		{"k8s 129 bytes", sized("k8s:pod/", 129), false},
+		{"other 129 bytes", sized("svc:", 129), false},
+	}
+	for _, tc := range cases {
+		fact := authFact("f-ref", "evidence.winservice.state", "running", "sha256:f-ref")
+		fact.TargetRef = tc.ref
+		sanitized, _ := SanitizeFactsForAdvisor([]domain.EvidenceFact{fact}, nil)
+		if (len(sanitized) == 1) != tc.ok {
+			t.Errorf("%s: admitted=%d, want ok=%v", tc.name, len(sanitized), tc.ok)
 		}
 	}
 }
