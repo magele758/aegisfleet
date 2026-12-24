@@ -263,7 +263,7 @@ hosts:
         require_session0: true
         tun_interface_hint: Meta
       nic_power:
-        adapter_pattern: Realtek|Intel
+        adapter_pattern: Realtek*
         require_pnp_capabilities: 0x18
         forbid_eee: true
         expected_min_link_mbps: 1000
@@ -320,7 +320,7 @@ hosts:
 		h.Windows.Proxy.TUNInterfaceHint != "Meta" {
 		t.Fatalf("unexpected Windows proxy: %+v", h.Windows.Proxy)
 	}
-	if h.Windows.NICPower == nil || h.Windows.NICPower.AdapterPattern != "Realtek|Intel" ||
+	if h.Windows.NICPower == nil || h.Windows.NICPower.AdapterPattern != "Realtek*" ||
 		h.Windows.NICPower.RequirePnPCapabilities == nil || *h.Windows.NICPower.RequirePnPCapabilities != 24 ||
 		!h.Windows.NICPower.ForbidEEE || h.Windows.NICPower.ExpectedMinLinkMbps != 1000 {
 		t.Fatalf("unexpected Windows nic_power: %+v", h.Windows.NICPower)
@@ -377,6 +377,51 @@ hosts:
 	}
 }
 
+func TestValidWindowsValue(t *testing.T) {
+	cases := []struct {
+		name    string
+		value   string
+		pattern bool
+		want    bool
+	}{
+		{"plain identifier", "sshd", false, true},
+		{"dots hyphens underscores at space", "mihomo_1.exe @svc-0", false, true},
+		{"unicode letters", "以太网", false, true},
+		{"exact 256 ASCII bytes", strings.Repeat("a", 256), false, true},
+		{"257 ASCII bytes rejected", strings.Repeat("a", 257), false, false},
+		{"255 UTF-8 bytes allowed", strings.Repeat("网", 85), false, true},
+		{"258 UTF-8 bytes rejected", strings.Repeat("网", 86), false, false},
+		{"wildcard star allowed in pattern", "Realtek*", true, true},
+		{"wildcard question allowed in pattern", "eth?", true, true},
+		{"wildcard star rejected when not pattern", "Realtek*", false, false},
+		{"wildcard question rejected when not pattern", "eth?", false, false},
+		{"empty rejected", "", false, false},
+		{"empty pattern rejected", "", true, false},
+		{"whitespace only rejected", "   ", true, false},
+		{"leading space rejected", " sshd", false, false},
+		{"trailing space rejected", "sshd ", false, false},
+		{"pipe rejected in pattern", "Realtek|Intel", true, false},
+		{"single quote rejected", "sshd'x", true, false},
+		{"double quote rejected", `sshd"x`, true, false},
+		{"semicolon rejected", "sshd;id", true, false},
+		{"dollar rejected", "$env:PATH", true, false},
+		{"backtick rejected", "Realtek`n*", true, false},
+		{"newline rejected", "a\nb", true, false},
+		{"carriage return rejected", "a\rb", true, false},
+		{"tab rejected", "a\tb", true, false},
+		{"nul rejected", "a\x00b", true, false},
+		{"invalid utf8 rejected", string([]byte{'a', 0xff, 'b'}), true, false},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := ValidWindowsValue(tc.value, tc.pattern); got != tc.want {
+				t.Fatalf("ValidWindowsValue(%q, %v) = %v, want %v", tc.value, tc.pattern, got, tc.want)
+			}
+		})
+	}
+}
+
 func TestHostConfigValidation(t *testing.T) {
 	validCases := []struct {
 		name string
@@ -424,9 +469,20 @@ func TestHostConfigValidation(t *testing.T) {
 				OS:      "windows",
 				Windows: &WindowsHostCfg{
 					Shell:        "pwsh",
+					Services:     []WinServiceCfg{{Name: strings.Repeat("a", 256)}},
 					UpdatePolicy: &WinUpdatePolicyCfg{ExpectedAUOptions: 5},
-					NICPower:     &WinNICPowerCfg{RequirePnPCapabilities: nil, ExpectedMinLinkMbps: 10000},
-					EventLog:     &WinEventLogCfg{LookbackMinutes: 1440},
+					Proxy: &WinProxyCfg{
+						ProcessName:      "mihomo.exe",
+						ServiceName:      "mihomo_svc@01",
+						TUNInterfaceHint: "Example TUN*?",
+					},
+					NICPower: &WinNICPowerCfg{
+						AdapterPattern:         "Realtek Gaming*?",
+						RequirePnPCapabilities: nil,
+						ExpectedMinLinkMbps:    10000,
+					},
+					EventLog: &WinEventLogCfg{LookbackMinutes: 1440},
+					WSL:      &WinWSLCfg{Distros: []string{"Ubuntu-24.04", "以太网"}, MaxMemoryGiB: 48},
 				},
 			},
 		},
@@ -600,6 +656,176 @@ func TestHostConfigValidation(t *testing.T) {
 			name:    "WSL empty Distro entry",
 			host:    HostTargetCfg{Name: "w", SSHHost: "w", OS: "windows", Windows: &WindowsHostCfg{WSL: &WinWSLCfg{Distros: []string{"Ubuntu", " "}, MaxMemoryGiB: 48}}},
 			wantSub: "distros",
+		},
+		{
+			name:    "NIC AdapterPattern rejects pipe Realtek|Intel",
+			host:    HostTargetCfg{Name: "w", SSHHost: "w", OS: "windows", Windows: &WindowsHostCfg{NICPower: &WinNICPowerCfg{AdapterPattern: "Realtek|Intel"}}},
+			wantSub: "adapter_pattern",
+		},
+		{
+			name:    "NIC AdapterPattern rejects quotes",
+			host:    HostTargetCfg{Name: "w", SSHHost: "w", OS: "windows", Windows: &WindowsHostCfg{NICPower: &WinNICPowerCfg{AdapterPattern: "Realtek'*"}}},
+			wantSub: "adapter_pattern",
+		},
+		{
+			name:    "NIC AdapterPattern rejects double quotes",
+			host:    HostTargetCfg{Name: "w", SSHHost: "w", OS: "windows", Windows: &WindowsHostCfg{NICPower: &WinNICPowerCfg{AdapterPattern: `Realtek"Intel`}}},
+			wantSub: "adapter_pattern",
+		},
+		{
+			name:    "NIC AdapterPattern rejects semicolon",
+			host:    HostTargetCfg{Name: "w", SSHHost: "w", OS: "windows", Windows: &WindowsHostCfg{NICPower: &WinNICPowerCfg{AdapterPattern: "Realtek;whoami"}}},
+			wantSub: "adapter_pattern",
+		},
+		{
+			name:    "NIC AdapterPattern rejects backtick",
+			host:    HostTargetCfg{Name: "w", SSHHost: "w", OS: "windows", Windows: &WindowsHostCfg{NICPower: &WinNICPowerCfg{AdapterPattern: "Realtek`n*"}}},
+			wantSub: "adapter_pattern",
+		},
+		{
+			name:    "NIC AdapterPattern rejects dollar",
+			host:    HostTargetCfg{Name: "w", SSHHost: "w", OS: "windows", Windows: &WindowsHostCfg{NICPower: &WinNICPowerCfg{AdapterPattern: "$env:NIC"}}},
+			wantSub: "adapter_pattern",
+		},
+		{
+			name:    "NIC AdapterPattern rejects leading space",
+			host:    HostTargetCfg{Name: "w", SSHHost: "w", OS: "windows", Windows: &WindowsHostCfg{NICPower: &WinNICPowerCfg{AdapterPattern: " Realtek*"}}},
+			wantSub: "adapter_pattern",
+		},
+		{
+			name:    "NIC AdapterPattern rejects trailing space",
+			host:    HostTargetCfg{Name: "w", SSHHost: "w", OS: "windows", Windows: &WindowsHostCfg{NICPower: &WinNICPowerCfg{AdapterPattern: "Realtek* "}}},
+			wantSub: "adapter_pattern",
+		},
+		{
+			name:    "NIC AdapterPattern rejects >256 bytes",
+			host:    HostTargetCfg{Name: "w", SSHHost: "w", OS: "windows", Windows: &WindowsHostCfg{NICPower: &WinNICPowerCfg{AdapterPattern: strings.Repeat("a", 257)}}},
+			wantSub: "adapter_pattern",
+		},
+		{
+			name:    "Service Name rejects semicolon",
+			host:    HostTargetCfg{Name: "w", SSHHost: "w", OS: "windows", Windows: &WindowsHostCfg{Services: []WinServiceCfg{{Name: "sshd;whoami"}}}},
+			wantSub: "windows.services[0].name",
+		},
+		{
+			name:    "Service Name rejects quotes",
+			host:    HostTargetCfg{Name: "w", SSHHost: "w", OS: "windows", Windows: &WindowsHostCfg{Services: []WinServiceCfg{{Name: "Tailscale'; Other"}}}},
+			wantSub: "windows.services[0].name",
+		},
+		{
+			name:    "Service Name rejects wildcard",
+			host:    HostTargetCfg{Name: "w", SSHHost: "w", OS: "windows", Windows: &WindowsHostCfg{Services: []WinServiceCfg{{Name: "sshd*"}}}},
+			wantSub: "windows.services[0].name",
+		},
+		{
+			name:    "Service Name rejects leading space",
+			host:    HostTargetCfg{Name: "w", SSHHost: "w", OS: "windows", Windows: &WindowsHostCfg{Services: []WinServiceCfg{{Name: " sshd"}}}},
+			wantSub: "windows.services[0].name",
+		},
+		{
+			name:    "Service Name rejects trailing space",
+			host:    HostTargetCfg{Name: "w", SSHHost: "w", OS: "windows", Windows: &WindowsHostCfg{Services: []WinServiceCfg{{Name: "sshd "}}}},
+			wantSub: "windows.services[0].name",
+		},
+		{
+			name:    "Service Name rejects >256 bytes",
+			host:    HostTargetCfg{Name: "w", SSHHost: "w", OS: "windows", Windows: &WindowsHostCfg{Services: []WinServiceCfg{{Name: strings.Repeat("s", 257)}}}},
+			wantSub: "windows.services[0].name",
+		},
+		{
+			name:    "Proxy ProcessName rejects pipe",
+			host:    HostTargetCfg{Name: "w", SSHHost: "w", OS: "windows", Windows: &WindowsHostCfg{Proxy: &WinProxyCfg{ProcessName: "proxy|Other"}}},
+			wantSub: "process_name",
+		},
+		{
+			name:    "Proxy ProcessName rejects wildcard",
+			host:    HostTargetCfg{Name: "w", SSHHost: "w", OS: "windows", Windows: &WindowsHostCfg{Proxy: &WinProxyCfg{ProcessName: "mihomo*"}}},
+			wantSub: "process_name",
+		},
+		{
+			name:    "Proxy ProcessName rejects trailing space",
+			host:    HostTargetCfg{Name: "w", SSHHost: "w", OS: "windows", Windows: &WindowsHostCfg{Proxy: &WinProxyCfg{ProcessName: "mihomo.exe "}}},
+			wantSub: "process_name",
+		},
+		{
+			name:    "Proxy ProcessName rejects >256 bytes",
+			host:    HostTargetCfg{Name: "w", SSHHost: "w", OS: "windows", Windows: &WindowsHostCfg{Proxy: &WinProxyCfg{ProcessName: strings.Repeat("p", 257)}}},
+			wantSub: "process_name",
+		},
+		{
+			name:    "Proxy ServiceName rejects semicolon",
+			host:    HostTargetCfg{Name: "w", SSHHost: "w", OS: "windows", Windows: &WindowsHostCfg{Proxy: &WinProxyCfg{ServiceName: "mihomo;stop"}}},
+			wantSub: "service_name",
+		},
+		{
+			name:    "Proxy ServiceName rejects wildcard",
+			host:    HostTargetCfg{Name: "w", SSHHost: "w", OS: "windows", Windows: &WindowsHostCfg{Proxy: &WinProxyCfg{ServiceName: "mihomo?"}}},
+			wantSub: "service_name",
+		},
+		{
+			name:    "Proxy ServiceName rejects leading space",
+			host:    HostTargetCfg{Name: "w", SSHHost: "w", OS: "windows", Windows: &WindowsHostCfg{Proxy: &WinProxyCfg{ServiceName: " mihomo"}}},
+			wantSub: "service_name",
+		},
+		{
+			name:    "Proxy ServiceName rejects >256 bytes",
+			host:    HostTargetCfg{Name: "w", SSHHost: "w", OS: "windows", Windows: &WindowsHostCfg{Proxy: &WinProxyCfg{ServiceName: strings.Repeat("v", 257)}}},
+			wantSub: "service_name",
+		},
+		{
+			name:    "Proxy TUNInterfaceHint rejects pipe",
+			host:    HostTargetCfg{Name: "w", SSHHost: "w", OS: "windows", Windows: &WindowsHostCfg{Proxy: &WinProxyCfg{TUNInterfaceHint: "Meta|WG"}}},
+			wantSub: "tun_interface_hint",
+		},
+		{
+			name:    "Proxy TUNInterfaceHint rejects quotes",
+			host:    HostTargetCfg{Name: "w", SSHHost: "w", OS: "windows", Windows: &WindowsHostCfg{Proxy: &WinProxyCfg{TUNInterfaceHint: `Meta"TUN`}}},
+			wantSub: "tun_interface_hint",
+		},
+		{
+			name:    "Proxy TUNInterfaceHint rejects leading space",
+			host:    HostTargetCfg{Name: "w", SSHHost: "w", OS: "windows", Windows: &WindowsHostCfg{Proxy: &WinProxyCfg{TUNInterfaceHint: " Meta"}}},
+			wantSub: "tun_interface_hint",
+		},
+		{
+			name:    "Proxy TUNInterfaceHint rejects >256 bytes",
+			host:    HostTargetCfg{Name: "w", SSHHost: "w", OS: "windows", Windows: &WindowsHostCfg{Proxy: &WinProxyCfg{TUNInterfaceHint: strings.Repeat("t", 257)}}},
+			wantSub: "tun_interface_hint",
+		},
+		{
+			name:    "WSL Distro rejects control char",
+			host:    HostTargetCfg{Name: "w", SSHHost: "w", OS: "windows", Windows: &WindowsHostCfg{WSL: &WinWSLCfg{Distros: []string{"Example\rName"}, MaxMemoryGiB: 48}}},
+			wantSub: "windows.wsl.distros[0]",
+		},
+		{
+			name:    "WSL Distro rejects semicolon",
+			host:    HostTargetCfg{Name: "w", SSHHost: "w", OS: "windows", Windows: &WindowsHostCfg{WSL: &WinWSLCfg{Distros: []string{"Ubuntu;id"}, MaxMemoryGiB: 48}}},
+			wantSub: "windows.wsl.distros[0]",
+		},
+		{
+			name:    "WSL Distro rejects quotes",
+			host:    HostTargetCfg{Name: "w", SSHHost: "w", OS: "windows", Windows: &WindowsHostCfg{WSL: &WinWSLCfg{Distros: []string{"Ubuntu'24"}, MaxMemoryGiB: 48}}},
+			wantSub: "windows.wsl.distros[0]",
+		},
+		{
+			name:    "WSL Distro rejects wildcard",
+			host:    HostTargetCfg{Name: "w", SSHHost: "w", OS: "windows", Windows: &WindowsHostCfg{WSL: &WinWSLCfg{Distros: []string{"Ubuntu*"}, MaxMemoryGiB: 48}}},
+			wantSub: "windows.wsl.distros[0]",
+		},
+		{
+			name:    "WSL Distro rejects leading space",
+			host:    HostTargetCfg{Name: "w", SSHHost: "w", OS: "windows", Windows: &WindowsHostCfg{WSL: &WinWSLCfg{Distros: []string{" Ubuntu"}, MaxMemoryGiB: 48}}},
+			wantSub: "windows.wsl.distros[0]",
+		},
+		{
+			name:    "WSL Distro rejects trailing space",
+			host:    HostTargetCfg{Name: "w", SSHHost: "w", OS: "windows", Windows: &WindowsHostCfg{WSL: &WinWSLCfg{Distros: []string{"Ubuntu "}, MaxMemoryGiB: 48}}},
+			wantSub: "windows.wsl.distros[0]",
+		},
+		{
+			name:    "WSL Distro rejects >256 bytes",
+			host:    HostTargetCfg{Name: "w", SSHHost: "w", OS: "windows", Windows: &WindowsHostCfg{WSL: &WinWSLCfg{Distros: []string{strings.Repeat("d", 257)}, MaxMemoryGiB: 48}}},
+			wantSub: "windows.wsl.distros[0]",
 		},
 	}
 

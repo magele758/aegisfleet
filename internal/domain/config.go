@@ -6,6 +6,8 @@ import (
 	"os"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"gopkg.in/yaml.v3"
 )
@@ -271,6 +273,27 @@ func (h HostTargetCfg) Validate() error {
 	return nil
 }
 
+// ValidWindowsValue reports whether value is a safe Windows identifier or
+// wildcard pattern (when pattern is true) for use in PowerShell probe configs.
+// Values must be non-empty, valid UTF-8 without leading or trailing whitespace,
+// at most 256 bytes, and contain only letters, digits, or " ._@-" (plus '*' and
+// '?' when pattern is true).
+func ValidWindowsValue(value string, pattern bool) bool {
+	if value == "" || strings.TrimSpace(value) != value || len(value) > 256 || !utf8.ValidString(value) {
+		return false
+	}
+	for _, r := range value {
+		if unicode.IsLetter(r) || unicode.IsNumber(r) || strings.ContainsRune(" ._@-", r) {
+			continue
+		}
+		if pattern && (r == '*' || r == '?') {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
 func (w *WindowsHostCfg) validate(hostName string) error {
 	switch w.Shell {
 	case "", "powershell", "pwsh":
@@ -286,6 +309,9 @@ func (w *WindowsHostCfg) validate(hostName string) error {
 		if strings.TrimSpace(svc.Name) == "" {
 			return fmt.Errorf("host %q: windows.services[%d] requires non-empty name", hostName, i)
 		}
+		if !ValidWindowsValue(svc.Name, false) {
+			return fmt.Errorf("host %q: invalid windows.services[%d].name %q", hostName, i, svc.Name)
+		}
 		switch svc.ExpectedStartType {
 		case "", "auto", "manual", "disabled":
 		default:
@@ -298,6 +324,15 @@ func (w *WindowsHostCfg) validate(hostName string) error {
 		}
 	}
 	if w.Proxy != nil {
+		if w.Proxy.ProcessName != "" && !ValidWindowsValue(w.Proxy.ProcessName, false) {
+			return fmt.Errorf("host %q: invalid windows.proxy.process_name %q", hostName, w.Proxy.ProcessName)
+		}
+		if w.Proxy.ServiceName != "" && !ValidWindowsValue(w.Proxy.ServiceName, false) {
+			return fmt.Errorf("host %q: invalid windows.proxy.service_name %q", hostName, w.Proxy.ServiceName)
+		}
+		if w.Proxy.TUNInterfaceHint != "" && !ValidWindowsValue(w.Proxy.TUNInterfaceHint, true) {
+			return fmt.Errorf("host %q: invalid windows.proxy.tun_interface_hint %q", hostName, w.Proxy.TUNInterfaceHint)
+		}
 		for _, port := range w.Proxy.ListenPorts {
 			if port < 1 || port > 65535 {
 				return fmt.Errorf("host %q: invalid windows.proxy.listen_ports entry %d (must be 1..65535)", hostName, port)
@@ -305,6 +340,9 @@ func (w *WindowsHostCfg) validate(hostName string) error {
 		}
 	}
 	if w.NICPower != nil {
+		if w.NICPower.AdapterPattern != "" && !ValidWindowsValue(w.NICPower.AdapterPattern, true) {
+			return fmt.Errorf("host %q: invalid windows.nic_power.adapter_pattern %q", hostName, w.NICPower.AdapterPattern)
+		}
 		if w.NICPower.RequirePnPCapabilities != nil && *w.NICPower.RequirePnPCapabilities < 0 {
 			return fmt.Errorf("host %q: invalid windows.nic_power.require_pnp_capabilities %d (must be >= 0)", hostName, *w.NICPower.RequirePnPCapabilities)
 		}
@@ -339,6 +377,9 @@ func (w *WindowsHostCfg) validate(hostName string) error {
 		for i, distro := range w.WSL.Distros {
 			if strings.TrimSpace(distro) == "" {
 				return fmt.Errorf("host %q: windows.wsl.distros[%d] must be non-empty", hostName, i)
+			}
+			if !ValidWindowsValue(distro, false) {
+				return fmt.Errorf("host %q: invalid windows.wsl.distros[%d] %q", hostName, i, distro)
 			}
 		}
 	}
