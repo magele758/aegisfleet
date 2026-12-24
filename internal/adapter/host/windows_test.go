@@ -799,6 +799,8 @@ func TestWindowsNICScriptExcludesEEEMaxSupportSpeedAndHandlesChineseToggle(t *te
 		"Max Support Speed",
 		"关闭|已关闭",
 		"开启|已开启",
+		"Get-ChildItem -LiteralPath $class -ErrorAction SilentlyContinue",
+		"Get-ItemProperty -LiteralPath $subkey.PSPath -ErrorAction SilentlyContinue",
 	} {
 		if !strings.Contains(windowsNICScript, want) {
 			t.Errorf("windowsNICScript missing %q", want)

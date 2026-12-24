@@ -990,9 +990,9 @@ if ($cfg.nic_power) {
             $class = 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4d36e972-e325-11ce-bfc1-08002be10318}'
             $interfaceId = ([string]$adapter.InterfaceGuid).Trim('{}')
             if ($interfaceId) {
-                foreach ($subkey in (Get-ChildItem -LiteralPath $class)) {
+                foreach ($subkey in (Get-ChildItem -LiteralPath $class -ErrorAction SilentlyContinue)) {
                     if ($subkey.PSChildName -notmatch '^\d{4}$') { continue }
-                    $properties = Get-ItemProperty -LiteralPath $subkey.PSPath
+                    $properties = Get-ItemProperty -LiteralPath $subkey.PSPath -ErrorAction SilentlyContinue
                     if (([string]$properties.NetCfgInstanceId).Trim('{}') -eq $interfaceId) {
                         $nic.pnpCapabilities = $properties.PnPCapabilities
                         break
