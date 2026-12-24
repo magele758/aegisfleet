@@ -221,7 +221,7 @@ func TestFeishuDispatcherSuccessAndGuards(t *testing.T) {
 	var logs strings.Builder
 	d := &FeishuDispatcher{
 		WebhookURL: srv.URL + "/hook/secret-token-xyz",
-		Logf:       func(format string, args ...any) { logs.WriteString(format) },
+		Logf:       func(format string, args ...any) { fmt.Fprintf(&logs, format+"\n", args...) },
 	}
 	if err := d.Send(context.Background(), card); err != nil {
 		t.Fatal(err)
@@ -452,19 +452,198 @@ func TestFeishuDispatcherNetworkFailureRedactsURL(t *testing.T) {
 	var logs strings.Builder
 	d := &FeishuDispatcher{
 		WebhookURL: closed + "/hook/secret-token-xyz",
-		Logf:       func(format string, args ...any) { logs.WriteString(format) },
+		Logf:       func(format string, args ...any) { fmt.Fprintf(&logs, format+"\n", args...) },
 	}
 	card := BuildIncidentCard(sampleIncident(), nil, "probe")
 	err := d.Send(context.Background(), card)
 	if err == nil {
 		t.Fatal("expected network error")
 	}
-	if strings.Contains(err.Error(), "secret-token-xyz") || strings.Contains(logs.String(), "secret-token-xyz") {
-		t.Fatalf("webhook leaked err=%v logs=%s", err, logs.String())
+	renderedLogs := logs.String()
+	if renderedLogs == "" {
+		t.Fatal("expected failure log entry")
+	}
+	if strings.Contains(err.Error(), "secret-token-xyz") ||
+		strings.Contains(err.Error(), "/hook/secret-token-xyz") ||
+		strings.Contains(renderedLogs, "secret-token-xyz") ||
+		strings.Contains(renderedLogs, "/hook/secret-token-xyz") {
+		t.Fatalf("webhook leaked err=%v logs=%s", err, renderedLogs)
 	}
 	if !strings.Contains(err.Error(), "[redacted-webhook]") && !strings.Contains(err.Error(), "/***") {
 		t.Fatalf("error should be redacted, got %v", err)
 	}
+}
+
+func TestFeishuDispatcherLogsRedactWebhookPathAndToken(t *testing.T) {
+	const (
+		secretToken = "secret-token-xyz"
+		webhookPath = "/open-apis/bot/v2/hook/" + secretToken
+	)
+	card := BuildIncidentCard(sampleIncident(), nil, "probe")
+
+	t.Run("rejection echoes webhook url and bare token", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"code":19024,"msg":"echo https://open.feishu.cn/open-apis/bot/v2/hook/secret-token-xyz and bare secret-token-xyz"}`)
+		}))
+		defer srv.Close()
+
+		var logs strings.Builder
+		d := &FeishuDispatcher{
+			WebhookURL: srv.URL + webhookPath,
+			Logf: func(format string, args ...any) {
+				logs.WriteString(fmt.Sprintf(format, args...))
+				logs.WriteByte('\n')
+			},
+		}
+		err := d.Send(context.Background(), card)
+		if err == nil {
+			t.Fatal("expected rejection error")
+		}
+		rendered := logs.String()
+		if !strings.Contains(rendered, "feishu dispatch rejected") || !strings.Contains(rendered, "code=19024") {
+			t.Fatalf("unexpected log output: %q", rendered)
+		}
+		if strings.Contains(rendered, secretToken) || strings.Contains(rendered, webhookPath) {
+			t.Fatalf("webhook secret leaked in rejection log: %q", rendered)
+		}
+		if strings.Contains(err.Error(), secretToken) || strings.Contains(err.Error(), webhookPath) {
+			t.Fatalf("webhook secret leaked in rejection error: %v", err)
+		}
+		if !strings.Contains(rendered, "echo https://open.feishu.cn/*** and bare ***") {
+			t.Fatalf("expected sanitized echo in rejection log, got: %q", rendered)
+		}
+	})
+
+	t.Run("rejection sanitizes token spanning truncation boundary", func(t *testing.T) {
+		msg := strings.Repeat("a", 115) + secretToken
+		body, err := json.Marshal(map[string]any{"code": 19024, "msg": msg})
+		if err != nil {
+			t.Fatal(err)
+		}
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write(body)
+		}))
+		defer srv.Close()
+
+		var logs strings.Builder
+		d := &FeishuDispatcher{
+			WebhookURL: srv.URL + webhookPath,
+			Logf: func(format string, args ...any) {
+				logs.WriteString(fmt.Sprintf(format, args...))
+				logs.WriteByte('\n')
+			},
+		}
+		if err := d.Send(context.Background(), card); err == nil {
+			t.Fatal("expected rejection error")
+		}
+		rendered := logs.String()
+		if strings.Contains(rendered, secretToken) || strings.Contains(rendered, "secre") || strings.Contains(rendered, webhookPath) {
+			t.Fatalf("partial or full token leaked across truncation boundary: %q", rendered)
+		}
+		if !strings.Contains(rendered, "***") {
+			t.Fatalf("expected redaction marker in log: %q", rendered)
+		}
+	})
+
+	t.Run("rejection with trailing slash webhook url", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"code":19024,"msg":"bad path /open-apis/bot/v2/hook/secret-token-xyz bare secret-token-xyz"}`)
+		}))
+		defer srv.Close()
+
+		var logs strings.Builder
+		d := &FeishuDispatcher{
+			WebhookURL: srv.URL + webhookPath + "/",
+			Logf: func(format string, args ...any) {
+				logs.WriteString(fmt.Sprintf(format, args...))
+				logs.WriteByte('\n')
+			},
+		}
+		if err := d.Send(context.Background(), card); err == nil {
+			t.Fatal("expected rejection error")
+		}
+		rendered := logs.String()
+		if strings.Contains(rendered, secretToken) || strings.Contains(rendered, webhookPath) {
+			t.Fatalf("webhook secret leaked with trailing slash: %q", rendered)
+		}
+	})
+
+	t.Run("network error redacts webhook url path and bare token", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+		closed := srv.URL
+		srv.Close()
+
+		var logs strings.Builder
+		d := &FeishuDispatcher{
+			WebhookURL: closed + webhookPath,
+			Logf: func(format string, args ...any) {
+				logs.WriteString(fmt.Sprintf(format, args...))
+				logs.WriteByte('\n')
+			},
+		}
+		err := d.Send(context.Background(), card)
+		if err == nil {
+			t.Fatal("expected network error")
+		}
+		rendered := logs.String()
+		if !strings.Contains(rendered, "feishu dispatch failed") {
+			t.Fatalf("expected failure log, got: %q", rendered)
+		}
+		if strings.Contains(rendered, secretToken) || strings.Contains(rendered, webhookPath) {
+			t.Fatalf("webhook secret leaked in network failure log: %q", rendered)
+		}
+		if strings.Contains(err.Error(), secretToken) || strings.Contains(err.Error(), webhookPath) {
+			t.Fatalf("webhook secret leaked in network failure error: %v", err)
+		}
+
+		// Also cover a transport error echoing only the bare token.
+		logs.Reset()
+		dBare := &FeishuDispatcher{
+			WebhookURL: closed + webhookPath,
+			HTTPClient: &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				return nil, errors.New("upstream rejected " + secretToken)
+			})},
+			Logf: func(format string, args ...any) {
+				logs.WriteString(fmt.Sprintf(format, args...))
+				logs.WriteByte('\n')
+			},
+		}
+		err = dBare.Send(context.Background(), card)
+		if err == nil {
+			t.Fatal("expected transport error")
+		}
+		rendered = logs.String()
+		if strings.Contains(rendered, secretToken) || strings.Contains(rendered, webhookPath) {
+			t.Fatalf("bare token leaked in transport failure log: %q", rendered)
+		}
+		if strings.Contains(err.Error(), secretToken) || strings.Contains(err.Error(), webhookPath) {
+			t.Fatalf("bare token leaked in transport failure error: %v", err)
+		}
+	})
+
+	t.Run("sanitizeNetErr respects minimum token segment length", func(t *testing.T) {
+		shortURL := "https://open.feishu.cn/hook/tok1234"
+		gotShort := sanitizeNetErr(errors.New("bare tok1234 and /hook/tok1234"), shortURL)
+		if !strings.Contains(gotShort, "bare tok1234") {
+			t.Fatalf("short segment (<8) should not be redacted bare: %q", gotShort)
+		}
+		if strings.Contains(gotShort, "/hook/tok1234") {
+			t.Fatalf("full path should still be redacted: %q", gotShort)
+		}
+
+		exactURL := "https://open.feishu.cn/hook/tok12345"
+		gotExact := sanitizeNetErr(errors.New("bare tok12345"), exactURL)
+		if strings.Contains(gotExact, "tok12345") || gotExact != "bare ***" {
+			t.Fatalf("8-char segment must be redacted bare, got: %q", gotExact)
+		}
+
+		if got := sanitizeNetErr(nil, exactURL); got != "" {
+			t.Fatalf("nil error = %q, want empty", got)
+		}
+	})
 }
 
 func TestFeishuDispatcherReadsWebhookFromEnv(t *testing.T) {

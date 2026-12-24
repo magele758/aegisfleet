@@ -96,14 +96,15 @@ func (d *FeishuDispatcher) Send(ctx context.Context, card domain.IncidentCard) e
 		Msg  string `json:"msg"`
 	}
 	if err := json.Unmarshal(body, &parsed); err != nil {
-		return fmt.Errorf("%w: feishu webhook %s: decode response: %s", ErrDeliveryAmbiguous, redactWebhook(webhook), err)
+		return fmt.Errorf("%w: feishu webhook %s: decode response: %s", ErrDeliveryAmbiguous, redactWebhook(webhook), sanitizeNetErr(err, webhook))
 	}
 	code, msg, ok := 0, parsed.Msg, parsed.Code != nil
 	if ok {
 		code = *parsed.Code
 	}
 	if !ok || code != 0 {
-		d.logf("feishu dispatch rejected webhook=%s code=%d msg=%s", redactWebhook(webhook), code, oneLine(msg, 120))
+		sanitizedMsg := oneLine(sanitizeNetErr(errors.New(msg), webhook), 120)
+		d.logf("feishu dispatch rejected webhook=%s code=%d msg=%s", redactWebhook(webhook), code, sanitizedMsg)
 		if !ok {
 			return fmt.Errorf("%w: feishu webhook %s: missing code", ErrDeliveryAmbiguous, redactWebhook(webhook))
 		}
@@ -361,8 +362,44 @@ func sanitizeNetErr(err error, rawURL string) string {
 	if rawURL != "" {
 		msg = strings.ReplaceAll(msg, rawURL, redactWebhook(rawURL))
 	}
-	if u, parseErr := url.Parse(rawURL); parseErr == nil && u.Path != "" && u.Path != "/" {
-		msg = strings.ReplaceAll(msg, u.Path, "/***")
+	if u, parseErr := url.Parse(rawURL); parseErr == nil {
+		for _, p := range []string{
+			u.Path,
+			u.EscapedPath(),
+			strings.TrimRight(u.Path, "/"),
+			strings.TrimRight(u.EscapedPath(), "/"),
+		} {
+			if p != "" && p != "/" {
+				msg = strings.ReplaceAll(msg, p, "/***")
+			}
+		}
+		for _, seg := range []string{lastPathSegment(u.Path), lastPathSegment(u.EscapedPath())} {
+			if len(seg) >= 8 {
+				msg = strings.ReplaceAll(msg, seg, "***")
+			}
+		}
+		if u.RawQuery != "" {
+			msg = strings.ReplaceAll(msg, "?"+u.RawQuery, "")
+			if len(u.RawQuery) >= 8 {
+				msg = strings.ReplaceAll(msg, u.RawQuery, "***")
+			}
+		}
+		if u.User != nil {
+			if pwd, ok := u.User.Password(); ok && len(pwd) >= 8 {
+				msg = strings.ReplaceAll(msg, pwd, "***")
+			}
+		}
 	}
 	return msg
+}
+
+func lastPathSegment(p string) string {
+	trimmed := strings.TrimRight(p, "/")
+	if trimmed == "" {
+		return ""
+	}
+	if idx := strings.LastIndexByte(trimmed, '/'); idx >= 0 {
+		return trimmed[idx+1:]
+	}
+	return trimmed
 }
