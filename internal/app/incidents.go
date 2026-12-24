@@ -16,11 +16,21 @@ import (
 	"github.com/magele758/aegisfleet/internal/verify"
 )
 
+const maxHostTargetRefLen = 1024
+
 var (
 	ErrDismissUnverified = errors.New("incident remains escalated because recovery was not verified")
 	ErrInvalidSignal     = errors.New("invalid signal plane or target")
 	targetPattern        = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.:@%/+\[\]-]{0,254}$`)
+	hostTargetPattern    = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.:@%/+\[\]-]*$`)
 )
+
+func validSignalTargetRef(ref string) bool {
+	if strings.HasPrefix(ref, "host:") {
+		return len(ref) <= maxHostTargetRefLen && hostTargetPattern.MatchString(ref)
+	}
+	return targetPattern.MatchString(ref)
+}
 
 type policyEventData struct {
 	eventData
@@ -32,7 +42,7 @@ type policyEventData struct {
 }
 
 func (c *ControlPlane) HandleSignal(ctx context.Context, sig domain.SignalEnvelope) (domain.Incident, error) {
-	if !sig.Plane.Valid() || !targetPattern.MatchString(sig.TargetRef) {
+	if !sig.Plane.Valid() || !validSignalTargetRef(sig.TargetRef) {
 		return domain.Incident{}, ErrInvalidSignal
 	}
 	sig = c.normalizeSignal(sig)

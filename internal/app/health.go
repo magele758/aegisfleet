@@ -90,18 +90,24 @@ func probeSamples(req domain.ProbeRequest, facts []domain.EvidenceFact, diskWarn
 		if sample.group == "" {
 			continue
 		}
-		if fact.Field == "evidence.winservice.state" && sample.known && !sample.healthy {
+		if fact.Field == "evidence.winservice.state" {
 			if m, ok := svcMeta[fact.TargetRef]; ok {
-				if m.hasExpected && !m.expectedRunning {
-					sample.healthy = true
-				} else if m.hasCritical && !m.critical {
+				if m.hasCritical && !m.critical {
+					sample.group = "win_service_warn"
 					sample.symptom = "win-service-warn"
+				}
+				if sample.known && !sample.healthy && m.hasExpected && !m.expectedRunning {
+					sample.healthy = true
 				}
 			}
 		}
 		samples = append(samples, sample)
 	}
 	return samples
+}
+
+func escapeHostScope(s string) string {
+	return strings.ReplaceAll(url.PathEscape(s), "@", "%40")
 }
 
 func probeHostScope(req domain.ProbeRequest, facts []domain.EvidenceFact) string {
@@ -118,7 +124,7 @@ func probeHostScope(req domain.ProbeRequest, facts []domain.EvidenceFact) string
 			return parts[1]
 		}
 	}
-	return url.PathEscape(req.TargetRef)
+	return escapeHostScope(req.TargetRef)
 }
 
 func sameProbeTarget(req domain.ProbeRequest, fact domain.EvidenceFact, hostScope string) bool {
@@ -141,8 +147,8 @@ func sameProbeTarget(req domain.ProbeRequest, fact domain.EvidenceFact, hostScop
 	if parts[0] == "host:host" {
 		return parts[2] == hostName && parts[1] == hostScope
 	}
-	return (req.ProbeKind == "all" || parts[0] == "host:"+req.ProbeKind) &&
-		(parts[1] == hostScope || parts[1] == hostScope+"@"+hostName)
+	return hostScope != "" && (req.ProbeKind == "all" || parts[0] == "host:"+req.ProbeKind) &&
+		(parts[1] == hostScope || !strings.Contains(hostScope, "@") && parts[1] == hostScope+"@"+hostName)
 }
 
 func factHealth(f domain.EvidenceFact, diskWarn float64) healthSample {
@@ -408,7 +414,26 @@ func (a *dismissAdapter) Probe(ctx context.Context, req domain.ProbeRequest) (do
 		a.snapshotRef = recorder.refs[0]
 	}
 	result := domain.ProbeResult{ObservedAt: observed.ObservedAt, Truncated: observed.Truncated}
-	if err != nil || observed.Truncated {
+	if observed.Truncated || recorder.err != nil {
+		return result, err
+	}
+	if err != nil {
+		if ctx.Err() == nil && req.Plane == domain.PlaneHost && strings.Contains(a.journal.symptom, "ssh-unreachable") {
+			all := probeSamples(req, observed.Facts, a.control.diskWarn(req.TargetRef))
+			var relevant []healthSample
+			for _, sample := range all {
+				if sample.group == "ssh" && dismissHostGroup(req, a.journal.symptom, sample.group) {
+					relevant = append(relevant, sample)
+				}
+			}
+			if status, _ := summarizeHealth(relevant, false); status == "healthy" {
+				result.Facts = []domain.EvidenceFact{{
+					Field: "probe_healthy", Value: true, SourceTrust: domain.TrustAuthenticatedProbe,
+					Collector: "dismiss", TargetRef: req.TargetRef, ObservedAt: observed.ObservedAt, SnapshotRef: a.snapshotRef,
+				}}
+				return result, nil
+			}
+		}
 		return result, err
 	}
 
@@ -447,6 +472,8 @@ func (a *dismissAdapter) Probe(ctx context.Context, req domain.ProbeRequest) (do
 func dismissHostGroup(req domain.ProbeRequest, symptom, group string) bool {
 	if req.ProbeKind != "all" {
 		switch symptom {
+		case "win-service-warn":
+			return req.ProbeKind == "win_service" && group == "win_service_warn"
 		case "win-service-config-drift":
 			return req.ProbeKind == "win_service" && group == "win_service_cfg"
 		case "win-proxy-session-drift":
@@ -485,6 +512,8 @@ func dismissHostGroup(req domain.ProbeRequest, symptom, group string) bool {
 		return group == "launchd"
 	case strings.Contains(symptom, "win-service-config-drift"):
 		return group == "win_service_cfg"
+	case strings.Contains(symptom, "win-service-warn"):
+		return group == "win_service_warn"
 	case strings.Contains(symptom, "win-service"):
 		return group == "win_service"
 	case strings.Contains(symptom, "win-proxy-session-drift"):
