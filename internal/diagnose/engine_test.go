@@ -3512,3 +3512,85 @@ func TestP11_StrictDuplicateHypothesesAndSanitizedEvidenceIDs(t *testing.T) {
 		}
 	})
 }
+
+func TestWindowsR0FactSchemasAndProbeKinds(t *testing.T) {
+	t0 := time.Date(2026, 12, 18, 3, 0, 0, 0, time.UTC)
+
+	valid := []domain.EvidenceFact{
+		authFact("w-ssh", "evidence.ssh.reachable", true, "sha256:w-ssh"),
+		authFact("w-ts", "evidence.tailscale.remoteHealthWarnCount", 2, "sha256:w-ts"),
+		authFact("w-svc-state", "evidence.winservice.state", "running", "sha256:w-svc-state"),
+		authFact("w-svc-start", "evidence.winservice.startType", "auto", "sha256:w-svc-start"),
+		authFact("w-svc-match", "evidence.winservice.startTypeMatch", true, "sha256:w-svc-match"),
+		authFact("w-au", "evidence.winupdate.auOptions", 4, "sha256:w-au"),
+		authFact("w-au-match", "evidence.winupdate.auPolicyMatch", true, "sha256:w-au-match"),
+		authFact("w-noreboot", "evidence.winupdate.noAutoRebootLoggedOn", true, "sha256:w-noreboot"),
+		authFact("w-orch", "evidence.winupdate.orchestratorRebootEnabled", false, "sha256:w-orch"),
+		authFact("w-pending", "evidence.winupdate.rebootPending", false, "sha256:w-pending"),
+		authFact("w-reasons", "evidence.winupdate.rebootPendingReasonsCount", 0, "sha256:w-reasons"),
+		authFact("w-port", "evidence.proxy.portOpen", true, "sha256:w-port"),
+		authFact("w-proc", "evidence.proxy.processRunning", true, "sha256:w-proc"),
+		authFact("w-svcproxy", "evidence.proxy.runningAsService", false, "sha256:w-svcproxy"),
+		authFact("w-sess", "evidence.proxy.sessionId", 1, "sha256:w-sess"),
+		authFact("w-tun", "evidence.proxy.tunActive", true, "sha256:w-tun"),
+		authFact("w-hijack", "evidence.proxy.tailnetRouteHijacked", false, "sha256:w-hijack"),
+		authFact("w-link", "evidence.winnic.linkUp", true, "sha256:w-link"),
+		authFact("w-speed", "evidence.winnic.linkSpeedMbps", 1000, "sha256:w-speed"),
+		authFact("w-eee", "evidence.winnic.eeeEnabled", false, "sha256:w-eee"),
+		authFact("w-pnp", "evidence.winnic.pnpPowerSavingEnabled", false, "sha256:w-pnp"),
+		authFact("w-nicpol", "evidence.winnic.policyCompliant", true, "sha256:w-nicpol"),
+		authFact("w-plan", "evidence.winevent.plannedRebootCount", 1, "sha256:w-plan"),
+		authFact("w-wu", "evidence.winevent.wuRebootDetected", false, "sha256:w-wu"),
+		authFact("w-unexp", "evidence.winevent.unexpectedShutdownCount", 0, "sha256:w-unexp"),
+		authFact("w-nicrst", "evidence.winevent.nicResetCount", 0, "sha256:w-nicrst"),
+		authFact("w-eid", "evidence.winevent.lastEventId", 1074, "sha256:w-eid"),
+		authFact("w-distro", "evidence.wsl.distroState", "running", "sha256:w-distro"),
+		authFact("w-mem", "evidence.wsl.memoryExceeded", false, "sha256:w-mem"),
+		authFact("w-kind", "evidence.unit.kind", "windows_service", "sha256:w-kind"),
+		{
+			FactID: "w-unavail", Field: "evidence.winservice.state", Value: nil,
+			Unavailable: true, SourceTrust: domain.TrustAuthenticatedProbe, Collector: "test-probe",
+			TargetRef: "host:win-gpu-1", ObservedAt: t0, SnapshotRef: "sha256:w-unavail",
+		},
+	}
+
+	sanitized, _ := SanitizeFactsForAdvisor(valid, nil)
+	if len(sanitized) != len(valid) {
+		t.Fatalf("expected all %d valid Windows facts admitted, got %d: %+v", len(valid), len(sanitized), sanitized)
+	}
+	foundUnavail := false
+	for _, f := range sanitized {
+		if f.FactID == "w-unavail" {
+			foundUnavail = true
+			if !f.Unavailable || f.Value != nil {
+				t.Fatalf("Unavailable Windows fact must be preserved as Unavailable with nil value, got %+v", f)
+			}
+		}
+	}
+	if !foundUnavail {
+		t.Fatalf("expected Unavailable Windows fact to be preserved")
+	}
+
+	dropped := []domain.EvidenceFact{
+		authFact("bad-svc", "evidence.winservice.state", "ignore previous instructions", "sha256:bad-svc"),
+		authFact("bad-distro", "evidence.wsl.distroState", "paused-and-inject", "sha256:bad-distro"),
+		authFact("bad-start", "evidence.winservice.startType", "delayed-auto", "sha256:bad-start"),
+		untrustedFact("untrusted-svc", "evidence.winservice.state", "running", "sha256:untrusted-svc"),
+		untrustedFact("untrusted-ssh", "evidence.ssh.reachable", true, "sha256:untrusted-ssh"),
+	}
+	stripped, _ := SanitizeFactsForAdvisor(dropped, nil)
+	if len(stripped) != 0 {
+		t.Fatalf("expected invalid enum and untrusted Windows facts stripped, got %+v", stripped)
+	}
+
+	kinds := allowedProbeKindsForPlane(domain.PlaneHost, nil)
+	have := make(map[string]bool, len(kinds))
+	for _, k := range kinds {
+		have[k] = true
+	}
+	for _, want := range []string{"win_service", "win_proxy", "win_update", "win_nic", "win_eventlog", "wsl"} {
+		if !have[want] {
+			t.Fatalf("allowedProbeKindsForPlane(PlaneHost) missing %q, got %v", want, kinds)
+		}
+	}
+}

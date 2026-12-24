@@ -1392,7 +1392,7 @@ func allowedProbeKindsForPlane(plane domain.Plane, disabled map[string]bool) []s
 	case domain.PlaneK8s:
 		candidates = []string{"k8s_pod", "k8s_node", "k8s_event", "k8s_deployment"}
 	default:
-		candidates = []string{"disk", "systemd", "docker", "tunnel", "gpu", "tailscale", "launchd"}
+		candidates = []string{"disk", "systemd", "docker", "tunnel", "gpu", "tailscale", "launchd", "win_service", "win_proxy", "win_update", "win_nic", "win_eventlog", "wsl"}
 	}
 	out := make([]string, 0, len(candidates))
 	for _, c := range candidates {
@@ -1613,6 +1613,9 @@ var allowedProbeParamKeys = map[string]bool{
 	"unit":      true,
 	"port":      true,
 	"label":     true,
+	"service":   true,
+	"adapter":   true,
+	"distro":    true,
 }
 
 func probeParamsViolation(plane domain.Plane, probeKind string, params map[string]string, nsLock k8sNamespaceLock) string {
