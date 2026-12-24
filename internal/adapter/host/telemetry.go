@@ -171,9 +171,22 @@ func (s tailscaleStatus) findNode(configuredNode, sshHost, name string) (*tailsc
 		}
 	}
 
-	for _, key := range [...]string{configuredNode, sshHost, name} {
-		if node, err := matchTailscaleNode(nodes, key); node != nil || err != nil {
+	if configuredNode != "" {
+		if node, err := matchTailscaleNode(nodes, configuredNode); node != nil || err != nil {
 			return node, err
+		}
+	}
+	if node, err := matchTailscaleNode(nodes, sshHost); node != nil || err != nil {
+		return node, err
+	}
+	// The configured SSH destination is authoritative when it is a literal
+	// IP address or FQDN. Only a short SSH alias may fall back to the name,
+	// and only when no explicit Tailscale node was configured.
+	if configuredNode == "" {
+		if _, err := parseTailscaleIP(sshHost); err != nil && !strings.Contains(tailscaleName(sshHost), ".") {
+			if node, err := matchTailscaleNode(nodes, name); node != nil || err != nil {
+				return node, err
+			}
 		}
 	}
 	return nil, fmt.Errorf("configured target %q is absent from tailscale status", name)

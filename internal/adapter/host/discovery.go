@@ -36,7 +36,7 @@ func configureHosts(config []domain.HostTargetCfg) []configuredHost {
 		if scope == "" {
 			scope = cfg.Name
 		}
-		h := configuredHost{cfg: cfg, destination: sshDestination(cfg.SSHHost), scope: url.PathEscape(scope)}
+		h := configuredHost{cfg: cfg, destination: sshDestination(cfg.SSHHost), scope: strings.ReplaceAll(url.PathEscape(scope), "@", "%40")}
 		h.ref = h.resourceRef("host", cfg.Name)
 		if roleCount[cfg.Role] > 1 {
 			// A role can contain several hosts that run identically named units.
