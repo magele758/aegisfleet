@@ -86,9 +86,19 @@ type tailscaleNode struct {
 	PeerRelay    string
 }
 
+type tailscaleSummary struct {
+	HostName  string  `json:"host_name"`
+	DNSName   string  `json:"dns_name"`
+	Online    *bool   `json:"online"`
+	Active    bool    `json:"active"`
+	Path      *string `json:"path"`
+	Relay     string  `json:"relay"`
+	PeerRelay string  `json:"peer_relay"`
+}
+
 func (p *probeSession) tailscale() error {
 	// The Hub's status shows the connection path from the Hub to the target.
-	output, err := p.local("tailscale", "status", "--json")
+	output, err := p.localQuiet("tailscale", "status", "--json")
 	if err != nil {
 		return err
 	}
@@ -101,32 +111,56 @@ func (p *probeSession) tailscale() error {
 	if _, host, ok := strings.Cut(sshHost, "@"); ok {
 		sshHost = host
 	}
-	node, err := status.findNode(sshHost, p.target.Name)
+	node, err := status.findNode(p.target.TailscaleNode, sshHost, p.target.Name)
 	if err != nil {
 		return err
 	}
 
+	var path string
 	if node.Online == nil {
 		p.fact("evidence.tailscale.selfOnline", nil, true)
-		p.fact("evidence.tailscale.path", nil, true)
-		return nil
+	} else {
+		p.fact("evidence.tailscale.selfOnline", *node.Online, false)
+		switch {
+		case !*node.Online:
+			path = "offline"
+		case node != status.Self && node.Active && node.CurAddr != "":
+			path = "direct"
+		case node != status.Self && node.Active && node.PeerRelay == "" && node.Relay != "":
+			path = "derp"
+		}
 	}
-	p.fact("evidence.tailscale.selfOnline", *node.Online, false)
-	switch {
-	case !*node.Online:
-		p.fact("evidence.tailscale.path", "offline", false)
-	case node != status.Self && node.Active && node.CurAddr != "":
-		p.fact("evidence.tailscale.path", "direct", false)
-	case node != status.Self && node.Active && node.PeerRelay == "" && node.Relay != "":
-		p.fact("evidence.tailscale.path", "derp", false)
-	default:
+	summary := tailscaleSummary{
+		HostName:  compactTailscaleText(node.HostName, 260),
+		DNSName:   compactTailscaleText(node.DNSName, 260),
+		Online:    node.Online,
+		Active:    node.Active,
+		Relay:     compactTailscaleText(node.Relay, 128),
+		PeerRelay: compactTailscaleText(node.PeerRelay, 128),
+	}
+	if path == "" {
 		// An idle peer can advertise a DERP region with no active connection.
 		p.fact("evidence.tailscale.path", nil, true)
+	} else {
+		p.fact("evidence.tailscale.path", path, false)
+		summary.Path = &path
 	}
+	compact, _ := json.Marshal(summary) // the summary contains only nullable scalars
+	p.capture(compact)
 	return nil
 }
 
-func (s tailscaleStatus) findNode(sshHost, name string) (*tailscaleNode, error) {
+func compactTailscaleText(value string, maxJSONBytes int) string {
+	if len(value) <= maxJSONBytes {
+		encoded, _ := json.Marshal(value)
+		if len(encoded) <= maxJSONBytes {
+			return value
+		}
+	}
+	return ""
+}
+
+func (s tailscaleStatus) findNode(configuredNode, sshHost, name string) (*tailscaleNode, error) {
 	nodes := make([]*tailscaleNode, 0, len(s.Peer)+1)
 	if s.Self != nil {
 		nodes = append(nodes, s.Self)
@@ -137,13 +171,8 @@ func (s tailscaleStatus) findNode(sshHost, name string) (*tailscaleNode, error) 
 		}
 	}
 
-	// The configured SSH destination is authoritative when it is a literal
-	// IP address. SSH aliases can fall back to the configured target name.
-	if node, err := matchTailscaleNode(nodes, sshHost); node != nil || err != nil {
-		return node, err
-	}
-	if _, err := parseTailscaleIP(sshHost); err != nil && !strings.Contains(tailscaleName(sshHost), ".") {
-		if node, err := matchTailscaleNode(nodes, name); node != nil || err != nil {
+	for _, key := range [...]string{configuredNode, sshHost, name} {
+		if node, err := matchTailscaleNode(nodes, key); node != nil || err != nil {
 			return node, err
 		}
 	}

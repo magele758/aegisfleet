@@ -2,14 +2,18 @@ package host
 
 import (
 	"context"
+	"encoding/base64"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
 	"net/netip"
 	"os/exec"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
+	"unicode/utf16"
 )
 
 // CmdRunner runs a command with the supplied arguments and returns its stdout.
@@ -25,7 +29,13 @@ const maxCommandStdout = 2 << 20
 var errStdoutLimit = errors.New("command stdout exceeds 2 MiB")
 
 func (ExecRunner) Run(ctx context.Context, name string, args ...string) ([]byte, error) {
+	return ExecRunner{}.RunInput(ctx, nil, name, args...)
+}
+
+// RunInput runs a command with the supplied stdin stream.
+func (ExecRunner) RunInput(ctx context.Context, input io.Reader, name string, args ...string) ([]byte, error) {
 	cmd := exec.CommandContext(ctx, name, args...)
+	cmd.Stdin = input
 	// A descendant can keep stderr open after the command exits.
 	cmd.WaitDelay = time.Second
 	stdout, err := cmd.StdoutPipe()
@@ -111,6 +121,12 @@ func sshDestination(destination string) string {
 }
 
 func (s *probeSession) remote(command string, args ...string) ([]byte, error) {
+	if s.sshTransportErr != nil {
+		return nil, s.sshTransportErr
+	}
+	if err := s.ctx.Err(); err != nil {
+		return nil, err
+	}
 	// OpenSSH sends one command string to the remote shell. Each caller selects
 	// a fixed template and any resource arguments come from the validated plan.
 	words := []string{"LC_ALL=C", command}
@@ -120,9 +136,31 @@ func (s *probeSession) remote(command string, args ...string) ([]byte, error) {
 		}
 		words = append(words, arg)
 	}
-	return s.local("ssh",
+	s.sshAttempted = true
+	output, err := s.runLocal(s.runner.Run, true, "ssh", s.sshArgs(strings.Join(words, " "))...)
+	var exitErr *exec.ExitError
+	switch {
+	case err == nil:
+		s.sshReachable = true
+	case errors.As(err, &exitErr):
+		// OpenSSH propagates a remote command's status and reserves 255 for
+		// transport errors. A failing probe command can still prove reachability.
+		code := exitErr.ExitCode()
+		if code > 0 && code < 255 {
+			s.sshReachable = true
+		} else if code == 255 && s.stopOnSSHFailure && !s.sshReachable {
+			s.sshTransportErr = err
+		}
+	}
+	return output, err
+}
+
+func (s *probeSession) sshArgs(command string) []string {
+	args := []string{
 		"-o", "BatchMode=yes",
 		"-o", "ConnectTimeout=5",
+		"-o", "ServerAliveInterval=5",
+		"-o", "ServerAliveCountMax=2",
 		"-o", "ControlMaster=auto",
 		"-o", "ControlPersist=60s",
 		"-o", "ControlPath=~/.ssh/af-%C",
@@ -133,16 +171,61 @@ func (s *probeSession) remote(command string, args ...string) ([]byte, error) {
 		"-o", "ForwardX11=no",
 		"-o", "PermitLocalCommand=no",
 		"-o", "RequestTTY=no",
-		"--", s.host.destination, strings.Join(words, " "),
-	)
+	}
+	if s.target.SSHPort > 0 {
+		args = append(args, "-p", strconv.Itoa(s.target.SSHPort))
+	}
+	return append(args, "--", s.host.destination, command)
 }
 
-func (s *probeSession) local(name string, args ...string) ([]byte, error) {
+func (s *probeSession) remotePowerShell(shell, script string) ([]byte, error) {
+	if shell == "" {
+		shell = "powershell"
+	}
+	if shell != "powershell" && shell != "pwsh" {
+		return nil, fmt.Errorf("unsupported Windows probe shell %q", shell)
+	}
+	const setup = "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); $ProgressPreference='SilentlyContinue'; $ErrorActionPreference='Stop';"
+	payload := encodePowerShell(setup + "\n" + script)
+	command := shell + " -NoProfile -NonInteractive -OutputFormat Text -EncodedCommand "
+	// The default Windows SSH shell (cmd.exe) limits command lines to 8191
+	// characters. Send large scripts over stdin within the same SSH call.
+	const maxInlineCommand = 8000
+	if len(command)+len(payload) > maxInlineCommand {
+		if runner, ok := s.runner.(interface {
+			RunInput(context.Context, io.Reader, string, ...string) ([]byte, error)
+		}); ok {
+			const launcher = `$body = [Console]::In.ReadToEnd(); & ([ScriptBlock]::Create([Text.Encoding]::Unicode.GetString([Convert]::FromBase64String($body))))`
+			run := func(ctx context.Context, name string, args ...string) ([]byte, error) {
+				return runner.RunInput(ctx, strings.NewReader(payload), name, args...)
+			}
+			return s.runLocal(run, false, "ssh", s.sshArgs(command+encodePowerShell(launcher))...)
+		}
+	}
+	return s.localQuiet("ssh", s.sshArgs(command+payload)...)
+}
+
+func encodePowerShell(script string) string {
+	codeUnits := utf16.Encode([]rune(script))
+	encoded := make([]byte, len(codeUnits)*2)
+	for i, unit := range codeUnits {
+		binary.LittleEndian.PutUint16(encoded[i*2:], unit)
+	}
+	return base64.StdEncoding.EncodeToString(encoded)
+}
+
+func (s *probeSession) localQuiet(name string, args ...string) ([]byte, error) {
+	return s.runLocal(s.runner.Run, false, name, args...)
+}
+
+func (s *probeSession) runLocal(run func(context.Context, string, ...string) ([]byte, error), capture bool, name string, args ...string) ([]byte, error) {
 	if err := s.ctx.Err(); err != nil {
 		return nil, err
 	}
-	output, err := s.runner.Run(s.ctx, name, args...)
-	s.capture(output)
+	output, err := run(s.ctx, name, args...)
+	if capture {
+		s.capture(output)
+	}
 	if cause := s.ctx.Err(); cause != nil {
 		return output, cause
 	}
