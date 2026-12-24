@@ -1609,22 +1609,38 @@ func isNamespacedK8sProbeKind(kind string) bool {
 
 const maxWindowsParamLen = 256
 
-var allowedProbeParamKeys = map[string]bool{
-	"namespace": true,
-	"pod":       true,
-	"container": true,
-	"unit":      true,
-	"port":      true,
-	"label":     true,
-	"service":   true,
-	"adapter":   true,
-	"distro":    true,
+type probeParamScope struct {
+	plane     domain.Plane
+	probeKind string
+}
+
+// k8sProbeParamKeys applies to every k8s probe kind; namespace is additionally bound to the incident.
+var k8sProbeParamKeys = map[string]bool{"namespace": true, "pod": true, "container": true}
+
+// hostProbeParamKeys mirrors the single parameter each host probe kind accepts in planStep
+// (internal/adapter/host/adapter.go). Unlisted kinds take no parameters.
+var hostProbeParamKeys = map[probeParamScope]map[string]bool{
+	{domain.PlaneHost, "systemd"}:     {"unit": true},
+	{domain.PlaneHost, "docker"}:      {"container": true},
+	{domain.PlaneHost, "tunnel"}:      {"port": true},
+	{domain.PlaneHost, "launchd"}:     {"label": true},
+	{domain.PlaneHost, "win_service"}: {"service": true},
+	{domain.PlaneHost, "win_nic"}:     {"adapter": true},
+	{domain.PlaneHost, "wsl"}:         {"distro": true},
+}
+
+func allowedProbeParamKeys(plane domain.Plane, probeKind string) map[string]bool {
+	if plane == domain.PlaneK8s && strings.HasPrefix(probeKind, "k8s_") {
+		return k8sProbeParamKeys
+	}
+	return hostProbeParamKeys[probeParamScope{plane, probeKind}]
 }
 
 func probeParamsViolation(plane domain.Plane, probeKind string, params map[string]string, nsLock k8sNamespaceLock) string {
+	allowedKeys := allowedProbeParamKeys(plane, probeKind)
 	hasNamespaceParam := false
 	for key, value := range params {
-		if !allowedProbeParamKeys[key] {
+		if !allowedKeys[key] {
 			return "disallowed parameter key"
 		}
 		if !isAllowedProbeParamValue(key, value) {
@@ -1632,9 +1648,6 @@ func probeParamsViolation(plane domain.Plane, probeKind string, params map[strin
 		}
 		if key == "namespace" {
 			hasNamespaceParam = true
-			if plane != domain.PlaneK8s {
-				return "namespace parameter forbidden outside k8s plane"
-			}
 			if !isValidK8sNamespace(value) {
 				return "disallowed parameter value"
 			}
