@@ -253,7 +253,7 @@ type OutboxEntry struct {
 type ProbeRequest struct {
 	Plane     Plane             `json:"plane"`
 	TargetRef string            `json:"target_ref"`
-	ProbeKind string            `json:"probe_kind"` // e.g. disk, systemd, docker, tunnel, gpu, tailscale, k8s_pod, k8s_node
+	ProbeKind string            `json:"probe_kind"` // e.g. disk, systemd, launchd, docker, tunnel, gpu, tailscale, win_service|win_proxy|win_update|win_nic|win_eventlog|wsl, k8s_pod, k8s_node
 	Risk      RiskTier          `json:"risk"`       // MUST be RiskR0; adapters reject non-R0!
 	Params    map[string]string `json:"params,omitempty"`
 }
