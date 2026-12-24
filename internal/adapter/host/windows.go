@@ -970,15 +970,17 @@ if ($cfg.nic_power) {
         try {
             $name = [System.Management.Automation.WildcardPattern]::Escape($adapter.Name)
             $advanced = @(Get-NetAdapterAdvancedProperty -Name $name -AllProperties | Where-Object {
-                $_.RegistryKeyword -match 'EEE|Energy|GreenEthernet|PowerSavingMode|SelectiveSuspend' -or
-                $_.DisplayName -match 'Energy Efficient|Green Ethernet|Power Saving|Selective Suspend'
+                ($_.RegistryKeyword -match 'EEE|Energy|GreenEthernet|PowerSavingMode|SelectiveSuspend' -or
+                $_.DisplayName -match 'Energy Efficient|Green Ethernet|Power Saving|Selective Suspend') -and
+                $_.RegistryKeyword -notmatch 'Max.*Speed$' -and
+                $_.DisplayName -notmatch 'Max Support Speed'
             })
             $enabled = $false
             $known = $advanced.Count -gt 0
             foreach ($property in $advanced) {
-                if ($property.DisplayValue -match '^(Enabled|On|启用|已启用)$' -or $property.RegistryValue -match '^[1-9]\d*$') {
+                if ($property.DisplayValue -match '^(Enabled|On|启用|已启用|开启|已开启)$' -or $property.RegistryValue -match '^[1-9]\d*$') {
                     $enabled = $true
-                } elseif ($property.DisplayValue -notmatch '^(Disabled|Off|禁用|已禁用)$' -and $property.RegistryValue -notmatch '^0$') {
+                } elseif ($property.DisplayValue -notmatch '^(Disabled|Off|禁用|已禁用|关闭|已关闭)$' -and $property.RegistryValue -notmatch '^0$') {
                     $known = $false
                 }
             }

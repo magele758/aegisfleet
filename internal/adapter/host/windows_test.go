@@ -792,3 +792,16 @@ function Get-WinEvent {
 	assertFact(t, result, "evidence.winevent.nicResetCount", 0, false)
 	assertFact(t, result, "evidence.winevent.lastEventId", 1074, false)
 }
+
+func TestWindowsNICScriptExcludesEEEMaxSupportSpeedAndHandlesChineseToggle(t *testing.T) {
+	for _, want := range []string{
+		"Max.*Speed$",
+		"Max Support Speed",
+		"关闭|已关闭",
+		"开启|已开启",
+	} {
+		if !strings.Contains(windowsNICScript, want) {
+			t.Errorf("windowsNICScript missing %q", want)
+		}
+	}
+}
