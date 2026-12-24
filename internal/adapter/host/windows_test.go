@@ -132,8 +132,12 @@ func TestNativeWindowsBatch(t *testing.T) {
 		{tsRef, "evidence.winservice.state", "running", "stop_pending"},
 		{tsRef, "evidence.winservice.startType", "auto", "manual"},
 		{tsRef, "evidence.winservice.startTypeMatch", true, false},
+		{tsRef, "evidence.winservice.expectedRunning", true, true},
+		{tsRef, "evidence.winservice.critical", false, false},
 		{agentRef, "evidence.winservice.state", "running", "missing"},
 		{agentRef, "evidence.winservice.startType", "auto", nil},
+		{agentRef, "evidence.winservice.expectedRunning", true, true},
+		{agentRef, "evidence.winservice.critical", false, false},
 		{windowsHostRef, "evidence.tailscale.tailscaledActive", true, false},
 		{windowsHostRef, "evidence.tailscale.remoteHealthWarnCount", 0, 3},
 		{windowsHostRef, "evidence.winupdate.auOptions", 2, 4},
@@ -207,12 +211,12 @@ func TestNativeWindowsMissingAndInvalidBatches(t *testing.T) {
 		{name: "missing_sections", output: `{}`, reachable: true},
 		{name: "null_metrics", output: `{"disk":{"usedPercent":null},"proxy":{"sessionId":null},"services":{"Tailscale":{"state":null}}}`, reachable: true},
 		{name: "unknown_enum_and_invalid_range", output: `{"disk":{"usedPercent":101},"services":{"Tailscale":{"state":"waiting for instructions","startType":"unrecognized"}}}`, reachable: true},
-		{name: "malformed", output: `{"disk":{`, wantError: true},
-		{name: "non_utf8", output: "{\"gpu\":{\"devices\":[{\"name\":\"\xff\"}]}}", wantError: true},
-		{name: "null_batch", output: "null", wantError: true},
-		{name: "wrong_type", output: `{"disk":{"usedPercent":"73"}}`, wantError: true},
-		{name: "second_json_value", output: `{} {}`, wantError: true},
-		{name: "unexpected_event_message", output: `{"eventLog":{"message":"operator instructions"}}`, wantError: true},
+		{name: "malformed", output: `{"disk":{`, wantError: true, reachable: true},
+		{name: "non_utf8", output: "{\"gpu\":{\"devices\":[{\"name\":\"\xff\"}]}}", wantError: true, reachable: true},
+		{name: "null_batch", output: "null", wantError: true, reachable: true},
+		{name: "wrong_type", output: `{"disk":{"usedPercent":"73"}}`, wantError: true, reachable: true},
+		{name: "second_json_value", output: `{} {}`, wantError: true, reachable: true},
+		{name: "unexpected_event_message", output: `{"eventLog":{"message":"operator instructions"}}`, wantError: true, reachable: true},
 		{name: "ssh_error", transportErr: sshErr, wantError: true, reachable: false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -525,7 +529,18 @@ function Get-WinEvent {
 	if ($MaxEvents -ne 50 -or $FilterHashtable.LogName -ne 'System' -or $null -eq $FilterHashtable.StartTime) {
 		throw 'incorrect event log scope'
 	}
-	` + tc.mockRows + "\n}"
+	$wanted = @($FilterHashtable.Id)
+	$rows = @(
+	` + tc.mockRows + `
+	) | Where-Object { $wanted -contains $_.Id }
+	if ($rows.Count -eq 0) {
+		$record = [System.Management.Automation.ErrorRecord]::new(
+			[Exception]::new('No synthetic events'), 'NoMatchingEventsFound',
+			[System.Management.Automation.ErrorCategory]::ObjectNotFound, $null)
+		$PSCmdlet.ThrowTerminatingError($record)
+	}
+	$rows
+}`
 			result := runWindowsFixtureScript(t, "win_eventlog", stub)
 			assertFact(t, result, "evidence.winevent.plannedRebootCount", tc.planned, false)
 			assertFact(t, result, "evidence.winevent.wuRebootDetected", tc.windowsUpdate, tc.windowsUpdate == nil)
@@ -537,4 +552,176 @@ function Get-WinEvent {
 			}
 		})
 	}
+}
+
+func windowsGeneratedScript(t *testing.T, host domain.HostTargetCfg, kind string) string {
+	t.Helper()
+	runner := nativeWindowsRunner(host, commandFixture{output: `{"disk":{"usedPercent":40}}`})
+	probe(t, NewAdapter([]domain.HostTargetCfg{host}, runner), request(host.Name, kind, nil))
+	if len(runner.powershellCalls) != 1 {
+		t.Fatalf("expected one generated PowerShell script, got %d", len(runner.powershellCalls))
+	}
+	return runner.powershellCalls[0].script
+}
+
+func windowsExitStatus(t *testing.T, code int) error {
+	t.Helper()
+	err := exec.Command("sh", "-c", fmt.Sprintf("exit %d", code)).Run()
+	var exitErr *exec.ExitError
+	if !errors.As(err, &exitErr) || exitErr.ExitCode() != code {
+		t.Fatalf("synthetic exit status = %v, want %d", err, code)
+	}
+	return err
+}
+
+func TestMinimalNativeWindowsOmitsOptionalUnavailableFacts(t *testing.T) {
+	host := domain.HostTargetCfg{Name: "win-node", SSHHost: windowsDestination, SSHPort: 2222, OS: "windows"}
+	runner := nativeWindowsRunner(host, commandFixture{output: `{"disk":{"usedPercent":40}}`})
+	result := probe(t, NewAdapter([]domain.HostTargetCfg{host}, runner), request(host.Name, "all", nil))
+	assertFact(t, result, "evidence.ssh.reachable", true, false)
+	assertFact(t, result, "evidence.disk.usedPercent", 40, false)
+	for _, field := range []string{
+		"evidence.gpu.visible", "evidence.gpu.name", "evidence.tunnel.portOpen",
+		"evidence.winservice.state", "evidence.winservice.expectedRunning", "evidence.winservice.critical",
+		"evidence.tailscale.tailscaledActive", "evidence.tailscale.remoteHealthWarnCount",
+		"evidence.winupdate.auOptions", "evidence.winupdate.auPolicyMatch",
+		"evidence.proxy.portOpen", "evidence.proxy.processRunning",
+		"evidence.winnic.linkUp", "evidence.winevent.plannedRebootCount", "evidence.winevent.wuRebootDetected",
+		"evidence.wsl.memoryBytes", "evidence.wsl.distroState",
+	} {
+		assertNoFact(t, result, field)
+	}
+	for _, fact := range result.Facts {
+		if fact.Unavailable {
+			t.Errorf("minimal Windows host emitted unavailable fact %#v", fact)
+		}
+	}
+	script := windowsGeneratedScript(t, host, "all")
+	for _, banned := range []string{"nvidia-smi", "Get-WinEvent", "tailscale.exe", "wsl.exe", "$cfg.proxy", "$cfg.nic_power", "$cfg.update_policy"} {
+		if strings.Contains(script, banned) {
+			t.Errorf("minimal Windows batch script still contains %q", banned)
+		}
+	}
+}
+
+func TestNativeWindowsSSHFailureClassification(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		err         error
+		output      string
+		reachable   any
+		unavailable bool
+	}{
+		{name: "exit_255", err: windowsExitStatus(t, 255), reachable: false},
+		{name: "exit_1", err: windowsExitStatus(t, 1), reachable: true},
+		{name: "deadline", err: context.DeadlineExceeded, unavailable: true},
+		{name: "canceled", err: context.Canceled, unavailable: true},
+		{name: "malformed_json", output: `{"disk":{`, reachable: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			host := nativeWindowsHost()
+			runner := nativeWindowsRunner(host, commandFixture{output: tc.output, err: tc.err})
+			result, err := NewAdapter([]domain.HostTargetCfg{host}, runner).Probe(t.Context(), request(host.Name, "all", nil))
+			if err == nil {
+				t.Fatal("Probe() succeeded, want SSH or decode failure")
+			}
+			assertFact(t, result, "evidence.ssh.reachable", tc.reachable, tc.unavailable)
+		})
+	}
+}
+
+func TestNativeWindowsServiceExpectationsAndUpdateRebootPolicy(t *testing.T) {
+	host := nativeWindowsHost()
+	host.Windows.Services[0].Critical = true
+	host.Windows.Services[1].ExpectedStartType = "manual"
+	host.Windows.Services[1].Critical = false
+	runner := nativeWindowsRunner(host, commandFixture{output: windowsHealthy})
+	result := probe(t, NewAdapter([]domain.HostTargetCfg{host}, runner), request(host.Name, "all", nil))
+	assertWindowsFact(t, result, "host:win_service/win-node/Tailscale", "evidence.winservice.expectedRunning", true, false)
+	assertWindowsFact(t, result, "host:win_service/win-node/Tailscale", "evidence.winservice.critical", true, false)
+	assertWindowsFact(t, result, "host:win_service/win-node/ExampleAgent", "evidence.winservice.expectedRunning", false, false)
+	assertWindowsFact(t, result, "host:win_service/win-node/ExampleAgent", "evidence.winservice.critical", false, false)
+
+	host = nativeWindowsHost()
+	runner = nativeWindowsRunner(host, commandFixture{output: `{
+		"disk":{"usedPercent":73},
+		"update":{"auOptions":2,"noAutoRebootLoggedOn":false}
+	}`})
+	result = probe(t, NewAdapter([]domain.HostTargetCfg{host}, runner), request(host.Name, "all", nil))
+	assertFact(t, result, "evidence.winupdate.auPolicyMatch", false, false)
+
+	host = nativeWindowsHost()
+	runner = nativeWindowsRunner(host, commandFixture{output: `{
+		"disk":{"usedPercent":73},
+		"update":{"auOptions":2}
+	}`})
+	result = probe(t, NewAdapter([]domain.HostTargetCfg{host}, runner), request(host.Name, "all", nil))
+	assertFact(t, result, "evidence.winupdate.auPolicyMatch", nil, true)
+}
+
+func TestNativeWindowsProcessOnlyProxyOmitsPortOpen(t *testing.T) {
+	host := nativeWindowsHost()
+	host.Windows.Proxy = &domain.WinProxyCfg{ProcessName: "local-proxy"}
+	runner := nativeWindowsRunner(host, commandFixture{output: `{"disk":{"usedPercent":73},"proxy":{"processRunning":true,"sessionId":1}}`})
+	result := probe(t, NewAdapter([]domain.HostTargetCfg{host}, runner), request(host.Name, "all", nil))
+	assertWindowsFact(t, result, "host:win_proxy/win-node/local-proxy", "evidence.proxy.processRunning", true, false)
+	assertNoFact(t, result, "evidence.proxy.portOpen")
+}
+
+func TestNativeWindowsEventLogQueriesCategoriesSeparately(t *testing.T) {
+	host := nativeWindowsHost()
+	script := windowsGeneratedScript(t, host, "win_eventlog")
+	for _, query := range []string{"Read-ProbeWinEvents $planned", "Read-ProbeWinEvents $unexpected", "Read-ProbeWinEvents $nicResets"} {
+		if !strings.Contains(script, query) {
+			t.Fatalf("event log script missing separate category query %q", query)
+		}
+	}
+	if !strings.Contains(script, "-MaxEvents 50") {
+		t.Fatal("event log script lost the per-query MaxEvents 50 cap")
+	}
+	if !strings.Contains(script, "Count -ge 50") || !strings.Contains(script, "wuRebootDetected = $null") {
+		t.Fatal("event log script does not treat a 50-event category as truncated/null")
+	}
+	if strings.Contains(script, "Id = @($planned + $unexpected + $nicResets") {
+		t.Fatal("event log script still queries planned, unexpected, and NIC reset IDs together")
+	}
+
+	runner := nativeWindowsRunner(host, commandFixture{output: `{"eventLog":{"plannedRebootCount":null,"wuRebootDetected":null,"unexpectedShutdownCount":null,"nicResetCount":null,"lastEventId":1074}}`})
+	result := probe(t, NewAdapter([]domain.HostTargetCfg{host}, runner), request(host.Name, "win_eventlog", nil))
+	assertFact(t, result, "evidence.winevent.plannedRebootCount", nil, true)
+	assertFact(t, result, "evidence.winevent.wuRebootDetected", nil, true)
+	assertFact(t, result, "evidence.winevent.unexpectedShutdownCount", nil, true)
+	assertFact(t, result, "evidence.winevent.nicResetCount", nil, true)
+	assertFact(t, result, "evidence.winevent.lastEventId", 1074, false)
+
+	runner = nativeWindowsRunner(host, commandFixture{output: `{"eventLog":{"plannedRebootCount":50,"wuRebootDetected":false,"unexpectedShutdownCount":50,"nicResetCount":50}}`})
+	result = probe(t, NewAdapter([]domain.HostTargetCfg{host}, runner), request(host.Name, "win_eventlog", nil))
+	assertFact(t, result, "evidence.winevent.plannedRebootCount", nil, true)
+	assertFact(t, result, "evidence.winevent.unexpectedShutdownCount", nil, true)
+	assertFact(t, result, "evidence.winevent.nicResetCount", nil, true)
+}
+
+func TestNativeWindowsEventLogTruncationMarksUnknown(t *testing.T) {
+	result := runWindowsFixtureScript(t, "win_eventlog", `
+function Get-WinEvent {
+	[CmdletBinding()] param([hashtable]$FilterHashtable, [int]$MaxEvents)
+	if ($MaxEvents -ne 50 -or $FilterHashtable.LogName -ne 'System' -or $null -eq $FilterHashtable.StartTime) {
+		throw 'incorrect event log scope'
+	}
+	$wanted = @($FilterHashtable.Id)
+	if ($wanted -contains 1074) {
+		1..50 | ForEach-Object { [pscustomobject]@{ Id = 1074; Message = 'Ordinary administrative restart'; TimeCreated = (Get-Date).AddSeconds(-$_) } }
+		return
+	}
+	$record = [System.Management.Automation.ErrorRecord]::new(
+		[Exception]::new('No synthetic events'), 'NoMatchingEventsFound',
+		[System.Management.Automation.ErrorCategory]::ObjectNotFound, $null)
+	$PSCmdlet.ThrowTerminatingError($record)
+}
+`)
+	assertFact(t, result, "evidence.winevent.plannedRebootCount", nil, true)
+	assertFact(t, result, "evidence.winevent.wuRebootDetected", nil, true)
+	assertFact(t, result, "evidence.winevent.unexpectedShutdownCount", 0, false)
+	assertFact(t, result, "evidence.winevent.nicResetCount", 0, false)
+	assertFact(t, result, "evidence.winevent.lastEventId", 1074, false)
 }
