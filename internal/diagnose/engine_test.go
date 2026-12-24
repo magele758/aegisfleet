@@ -7,6 +7,7 @@ import (
 	"math"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -2721,7 +2722,7 @@ func TestP01_ClusterTargetRefNamespaceLock(t *testing.T) {
 			{
 				FactID: "il3", Field: "evidence.launchd.state", Value: "running",
 				SourceTrust: domain.TrustAuthenticatedProbe, Collector: "host",
-				TargetRef: "host:" + strings.Repeat("a", 512), ObservedAt: t0,
+				TargetRef: "host:" + strings.Repeat("a", 1024), ObservedAt: t0,
 			},
 			{
 				FactID: "il4", Field: "k8s.pod.pending", Value: "payments/api-0",
@@ -3642,7 +3643,11 @@ func TestWindowsProbeParamValidation(t *testing.T) {
 		}
 	}
 	for _, tc := range cases {
-		msg := probeParamsViolation(domain.PlaneHost, "win_service", map[string]string{tc.key: tc.value}, k8sNamespaceLock{})
+		kind := map[string]string{
+			"service": "win_service", "adapter": "win_nic", "distro": "wsl",
+			"unit": "systemd", "label": "launchd", "container": "docker",
+		}[tc.key]
+		msg := probeParamsViolation(domain.PlaneHost, kind, map[string]string{tc.key: tc.value}, k8sNamespaceLock{})
 		if (msg == "") != tc.ok {
 			t.Errorf("param %s=%q: ok=%v, violation=%q", tc.key, tc.value, tc.ok, msg)
 		}
@@ -3656,8 +3661,8 @@ func TestSanitizeFactsHostTargetRefLengthLimit(t *testing.T) {
 		ok        bool
 	}{
 		{"host 200 bytes", sized("host:win_service/win-node/", 200), true},
-		{"host 512 bytes", sized("host:win_service/win-node/", 512), true},
-		{"host 513 bytes", sized("host:win_service/win-node/", 513), false},
+		{"host 1024 bytes", sized("host:win_service/win-node/", 1024), true},
+		{"host 1025 bytes", sized("host:win_service/win-node/", 1025), false},
 		{"host unsafe char", sized("host:win_service/win-node/", 199) + "|", false},
 		{"k8s 129 bytes", sized("k8s:pod/", 129), false},
 		{"other 129 bytes", sized("svc:", 129), false},
@@ -3668,6 +3673,66 @@ func TestSanitizeFactsHostTargetRefLengthLimit(t *testing.T) {
 		sanitized, _ := SanitizeFactsForAdvisor([]domain.EvidenceFact{fact}, nil)
 		if (len(sanitized) == 1) != tc.ok {
 			t.Errorf("%s: admitted=%d, want ok=%v", tc.name, len(sanitized), tc.ok)
+		}
+	}
+}
+
+func TestAdvisorTargetRefAdmitsEscapedCJKServiceName(t *testing.T) {
+	name := strings.Repeat("服", 85) // 255 bytes: the longest Windows service name in 3-byte runes.
+	ref := "host:win_service/win-node/" + url.PathEscape(name)
+	if len(ref) != 791 {
+		t.Fatalf("unexpected fixture length %d", len(ref))
+	}
+	if !isSafeTargetRefMetadata(ref) {
+		t.Fatalf("expected %d-byte escaped service TargetRef to be accepted", len(ref))
+	}
+	fact := authFact("f-cjk", "evidence.winservice.state", "running", "sha256:f-cjk")
+	fact.TargetRef = ref
+	if sanitized, _ := SanitizeFactsForAdvisor([]domain.EvidenceFact{fact}, nil); len(sanitized) != 1 {
+		t.Fatalf("expected escaped CJK service fact to survive sanitization, got %+v", sanitized)
+	}
+	if over := ref + strings.Repeat("a", 1025-len(ref)); isSafeTargetRefMetadata(over) {
+		t.Fatalf("expected %d-byte TargetRef to be rejected", len(over))
+	}
+}
+
+func TestProbeParamKeysBoundToProbeKind(t *testing.T) {
+	lock := k8sNamespaceLock{namespace: "payments"}
+	cases := []struct {
+		plane      domain.Plane
+		kind       string
+		key, value string
+		ok         bool
+	}{
+		{domain.PlaneHost, "systemd", "unit", "nginx.service", true},
+		{domain.PlaneHost, "docker", "container", "app", true},
+		{domain.PlaneHost, "tunnel", "port", "8080", true},
+		{domain.PlaneHost, "launchd", "label", "com.example.agent", true},
+		{domain.PlaneHost, "win_service", "service", "Spooler", true},
+		{domain.PlaneHost, "win_nic", "adapter", "nic", true},
+		{domain.PlaneHost, "wsl", "distro", "Ubuntu", true},
+		{domain.PlaneK8s, "k8s_pod", "namespace", "payments", true},
+		{domain.PlaneK8s, "k8s_pod", "pod", "api-0", true},
+		{domain.PlaneHost, "win_nic", "service", "Spooler", false},
+		{domain.PlaneHost, "all", "service", "Spooler", false},
+		{domain.PlaneHost, "disk", "service", "Spooler", false},
+		{domain.PlaneK8s, "k8s_pod", "service", "Spooler", false},
+		{domain.PlaneHost, "win_service", "adapter", "nic", false},
+		{domain.PlaneHost, "win_proxy", "distro", "Ubuntu", false},
+		{domain.PlaneHost, "systemd", "container", "app", false},
+		{domain.PlaneHost, "k8s_pod", "pod", "api-0", false},
+		{domain.PlaneHost, "disk", "namespace", "payments", false},
+		{domain.PlaneK8s, "systemd", "unit", "nginx.service", false},
+		{domain.Plane(""), "systemd", "unit", "nginx.service", false},
+	}
+	for _, tc := range cases {
+		msg := probeParamsViolation(tc.plane, tc.kind, map[string]string{tc.key: tc.value}, lock)
+		want := ""
+		if !tc.ok {
+			want = "disallowed parameter key"
+		}
+		if msg != want {
+			t.Errorf("%s/%s %s=%q: violation=%q, want %q", tc.plane, tc.kind, tc.key, tc.value, msg, want)
 		}
 	}
 }

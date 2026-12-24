@@ -37,7 +37,7 @@ const (
 	maxAdvisorResponseBytes = 1 << 20
 	maxStructuredStringRune = 64
 	maxIdentifierLen        = 128
-	maxHostTargetRefLen     = 512 // host:<kind>/<scope>/<path-escaped Windows service or NIC name>
+	maxHostTargetRefLen     = 1024 // host:<kind>/<scope>/<path-escaped Windows service or NIC name>
 	maxK8sDNSLabelRune      = 63
 	maxK8sDNSSubdomainRune  = 253
 	maxK8sScopedRefRune     = maxK8sDNSLabelRune + 1 + maxK8sDNSSubdomainRune // 317
