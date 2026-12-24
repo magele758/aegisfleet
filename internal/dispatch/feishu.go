@@ -173,23 +173,25 @@ func BuildFeishuPayload(card domain.IncidentCard) ([]byte, error) {
 	return buf, nil
 }
 
+// mdDiv strips backticks: custom-bot lark_md renders them literally, and card
+// fields such as summaries or hypotheses may carry them.
 func mdDiv(content string) map[string]any {
 	return map[string]any{
 		"tag": "div",
 		"text": map[string]any{
 			"tag":     "lark_md",
-			"content": content,
+			"content": strings.ReplaceAll(content, "`", ""),
 		},
 	}
 }
 
 func feishuOverview(card domain.IncidentCard) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "**状态** `%s`\n", card.State)
-	fmt.Fprintf(&b, "**目标** `%s`（%s）\n", card.TargetRef, card.Plane)
+	fmt.Fprintf(&b, "**状态** %s\n", card.State)
+	fmt.Fprintf(&b, "**目标** %s（%s）\n", card.TargetRef, card.Plane)
 	fmt.Fprintf(&b, "**触发** %s\n", inlineOrDash(card.Trigger))
 	fmt.Fprintf(&b, "**摘要** %s\n", inlineOrDash(card.Summary))
-	fmt.Fprintf(&b, "**建议** `%s` / `%s` / `%s`", card.Autonomy, card.Risk, card.DispatchTarget)
+	fmt.Fprintf(&b, "**建议** %s / %s / %s", card.Autonomy, card.Risk, card.DispatchTarget)
 	if card.AbstainReason != "" {
 		fmt.Fprintf(&b, "\n**弃权** %s", card.AbstainReason)
 	}
@@ -229,20 +231,21 @@ func feishuEvidence(card domain.IncidentCard) string {
 		if i > 0 {
 			b.WriteByte('\n')
 		}
-		fmt.Fprintf(&b, "- `%s`", ref)
+		fmt.Fprintf(&b, "- %s", ref)
 	}
 	return b.String()
 }
 
 func feishuCLI(card domain.IncidentCard) string {
 	var b strings.Builder
-	b.WriteString("**CLI**\n")
+	// The label carries the lowercase custom-bot keyword on every card.
+	b.WriteString("**aegisfleet CLI**\n")
 	cmds := cliCommands(card)
 	for i, cmd := range cmds {
 		if i > 0 {
 			b.WriteByte('\n')
 		}
-		fmt.Fprintf(&b, "`%s`", cmd)
+		b.WriteString(cmd)
 	}
 	return b.String()
 }

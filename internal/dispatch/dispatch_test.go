@@ -269,6 +269,57 @@ func TestFeishuDispatcherSuccessAndGuards(t *testing.T) {
 	}
 }
 
+func TestBuildFeishuPayloadLarkMDHasNoBackticksAndKeepsKeyword(t *testing.T) {
+	prop := sampleProposal(domain.AutonomyL1, domain.RiskR1, domain.DispatchHumanTicket)
+	prop.Summary = "disk pressure on `/var`"
+	prop.AbstainReason = "`df` output missing"
+	prop.DryRunSummary = "restart `nginx`"
+	prop.PostCheckPlan = "run `probe`"
+	prop.Hypotheses = []domain.Hypothesis{{ID: "h-tick", Statement: "`nginx` leak", Confidence: 0.5, Status: "open"}}
+	full := BuildIncidentCard(sampleIncident(), prop, "`kuma` down")
+	noActions := full
+	noActions.Actions = nil
+
+	for name, card := range map[string]domain.IncidentCard{"full": full, "no actions": noActions, "zero": {}} {
+		t.Run(name, func(t *testing.T) {
+			raw, err := BuildFeishuPayload(card)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !strings.Contains(string(raw), "aegisfleet") {
+				t.Fatalf("payload missing lowercase keyword:\n%s", raw)
+			}
+			var payload struct {
+				Card struct {
+					Elements []struct {
+						Text struct {
+							Tag     string `json:"tag"`
+							Content string `json:"content"`
+						} `json:"text"`
+					} `json:"elements"`
+				} `json:"card"`
+			}
+			if err := json.Unmarshal(raw, &payload); err != nil {
+				t.Fatal(err)
+			}
+			var all strings.Builder
+			for _, el := range payload.Card.Elements {
+				if el.Text.Tag != "lark_md" {
+					continue
+				}
+				if strings.Contains(el.Text.Content, "`") {
+					t.Errorf("lark_md content has literal backtick: %q", el.Text.Content)
+				}
+				all.WriteString(el.Text.Content + "\n")
+			}
+			// The label carries the bot keyword independently of the command lines.
+			if !strings.Contains(all.String(), "**aegisfleet CLI**") {
+				t.Errorf("lark_md missing keyword label:\n%s", all.String())
+			}
+		})
+	}
+}
+
 func TestFeishuDispatcherRejectsBadResponses(t *testing.T) {
 	card := BuildIncidentCard(sampleIncident(), sampleProposal(domain.AutonomyL1, domain.RiskR1, domain.DispatchHumanTicket), "probe")
 	cases := []struct {
