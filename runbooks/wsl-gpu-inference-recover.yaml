@@ -1,0 +1,32 @@
+apiVersion: aegisfleet.io/v1
+kind: RunbookPolicy
+metadata:
+  name: wsl-gpu-inference-recover
+  version: "1.0.0"
+  plane: host
+spec:
+  autonomyCeiling: L2
+  risk: R2
+  dispatchTarget: HUMAN_TICKET
+  when:
+    all:
+      - { field: evidence.gpu.hardwareXid, op: eq, value: false, source_trust: authenticated_probe }
+      - { field: evidence.gpu.portOpen, op: eq, value: false, source_trust: authenticated_probe }
+      - { field: target.role, op: not-in, value: [control-plane-hub], source_trust: authenticated_probe }
+  gates:
+    leaseDurationSeconds: 90
+    renewEverySeconds: 30
+    minSilenceSeconds: 600
+    verifyStableWindowSeconds: 300
+    approvalTimeoutSeconds: 1800
+    approvalReminderSeconds: 900
+  actions:
+    - kind: RecycleAllowlistedProcess
+      allowNames: [vllm, comfyui]
+  postCheck:
+    all:
+      - { field: evidence.gpu.portOpen, op: eq, value: true, source_trust: authenticated_probe }
+      - { field: evidence.gpu.hardwareXid, op: eq, value: false, source_trust: authenticated_probe }
+    windowSeconds: 300
+  rollback:
+    kind: StopAllowlistedProcess

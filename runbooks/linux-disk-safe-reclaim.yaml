@@ -1,0 +1,41 @@
+apiVersion: aegisfleet.io/v1
+kind: RunbookPolicy
+metadata:
+  name: linux-disk-safe-reclaim
+  version: "1.0.0"
+  plane: host
+spec:
+  autonomyCeiling: L2
+  risk: R1
+  dispatchTarget: HUMAN_TICKET
+  when:
+    all:
+      - { field: evidence.os, op: eq, value: linux, source_trust: authenticated_probe }
+      - { field: evidence.disk.usedPercent, op: gt, value: 90, source_trust: authenticated_probe }
+      - { field: evidence.disk.inodeUsedPercent, op: lt, value: 98, source_trust: authenticated_probe }
+      - { field: target.role, op: not-in, value: [control-plane-hub], source_trust: authenticated_probe }
+  gates:
+    leaseDurationSeconds: 90
+    renewEverySeconds: 30
+    minSilenceSeconds: 600
+    verifyStableWindowSeconds: 180
+    approvalTimeoutSeconds: 1800
+    approvalReminderSeconds: 900
+    maxDeleteBytes: 5368709120
+  actions:
+    - kind: ReclaimAllowlistedFiles
+      allowPrefixes: [/tmp, /var/tmp, /var/cache/aegisfleet]
+      denyPrefixes: [/, /etc, /home, /root, /var/lib, /var/log, /boot]
+      maxBytes: 5368709120
+      minAgeHours: 24
+      skipOpenFiles: true
+      followSymlinks: false
+  postCheck:
+    all:
+      - { field: evidence.disk.usedPercent, op: lt, value: 90, source_trust: authenticated_probe }
+      - { field: evidence.ssh.reachable, op: eq, value: true, source_trust: authenticated_probe }
+    windowSeconds: 180
+  rollback:
+    kind: None
+    reason: deleted cache files have no deterministic inverse operator
+    onFailureState: ESCALATED

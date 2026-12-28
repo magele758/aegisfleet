@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/magele758/aegisfleet/internal/domain"
+	"github.com/magele758/aegisfleet/internal/execute"
 	"github.com/magele758/aegisfleet/internal/fsm"
 	"github.com/magele758/aegisfleet/internal/ingest"
 	"github.com/magele758/aegisfleet/internal/watchdog"
@@ -48,8 +49,8 @@ func (c *ControlPlane) Handler() http.Handler {
 	api := http.NewServeMux()
 	c.incidentQueries(api)
 	c.consoleRoutes(api)
-	mux.Handle("/api/v1/", api)
-	mux.Handle("/", webui.Handler())
+	mux.Handle("/api/v1/", c.consoleLoopbackHostGuard(api, true))
+	mux.Handle("/", c.consoleLoopbackHostGuard(webui.Handler(), false))
 	return mux
 }
 
@@ -73,12 +74,22 @@ func (c *ControlPlane) webhook(parse func([]byte, time.Time) (domain.SignalEnvel
 		if nativeNotifications {
 			c.applyNativeWebhookDefaults(&signal, body)
 		}
+		if strings.Contains(signal.TargetRef, "://") {
+			writeControlError(w, ErrInvalidSignal)
+			return
+		}
+		if strings.Contains(signal.HostName, "://") {
+			signal.HostName = sanitizeHostnameFromURL(signal.HostName)
+		}
+		if strings.Contains(signal.SymptomClass, "://") {
+			signal.SymptomClass = "alert"
+		}
 		incident, err := c.HandleSignal(r.Context(), signal)
 		if err != nil {
 			writeControlError(w, err)
 			return
 		}
-		writeJSON(w, http.StatusOK, incident)
+		writeJSON(w, http.StatusOK, sanitizeIncidentForAPI(incident))
 	}))
 }
 
@@ -105,21 +116,38 @@ func (c *ControlPlane) applyNativeWebhookDefaults(sig *domain.SignalEnvelope, bo
 	switch sig.Source {
 	case "uptime_kuma":
 		if payload.Heartbeat == nil || payload.Monitor == nil {
+			if strings.Contains(sig.HostName, "://") {
+				sig.HostName = sanitizeHostnameFromURL(sig.HostName)
+			}
 			return
 		}
-		if !targetPattern.MatchString(sig.TargetRef) {
-			// A display name may contain spaces or punctuation that a target ID cannot use.
+		if !targetPattern.MatchString(sig.TargetRef) || strings.Contains(sig.TargetRef, "://") {
+			// A display name may contain spaces or punctuation that a target ID cannot use,
+			// and monitor URLs may carry credentials or secret paths.
 			hostname := strings.TrimSpace(payload.Monitor.Hostname)
-			if hostname == "" {
-				if monitorURL, err := url.Parse(payload.Monitor.URL); err == nil {
-					hostname = monitorURL.Hostname()
+			if hostname == "" || strings.Contains(hostname, "://") {
+				rawMonitorHost := hostname
+				hostname = sanitizeHostnameFromURL(payload.Monitor.URL)
+				if hostname == "" {
+					hostname = sanitizeHostnameFromURL(sig.TargetRef)
+				}
+				if hostname == "" && strings.Contains(rawMonitorHost, "://") {
+					hostname = sanitizeHostnameFromURL(rawMonitorHost)
 				}
 			}
-			if targetPattern.MatchString(hostname) {
+			if hostname != "" && targetPattern.MatchString(hostname) && !strings.Contains(hostname, "://") {
 				sig.TargetRef, sig.HostName = hostname, hostname
 			} else if id, err := payload.Monitor.ID.Int64(); err == nil && id > 0 {
 				sig.TargetRef = "kuma-monitor-" + strconv.FormatInt(id, 10)
+				if strings.Contains(sig.HostName, "://") {
+					sig.HostName = ""
+				}
+			} else if strings.Contains(sig.TargetRef, "://") {
+				sig.TargetRef, sig.HostName = "", ""
 			}
+		}
+		if strings.Contains(sig.HostName, "://") {
+			sig.HostName = sanitizeHostnameFromURL(sig.HostName)
 		}
 		if payload.Heartbeat.Status != "0" {
 			return
@@ -166,6 +194,9 @@ func (c *ControlPlane) storageAndPolicyReady(ctx context.Context) error {
 	if c.policy == nil {
 		return errors.New("Cedar policy is unavailable")
 	}
+	if err := c.policy.LastPersistError(); err != nil {
+		return err
+	}
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
 	// Every real lease key has a plane prefix and colon. A write against this
@@ -188,6 +219,24 @@ func (c *ControlPlane) snitchReady(ctx context.Context) error {
 	return nil
 }
 
+func sanitizeHostnameFromURL(raw string) string {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil {
+		return ""
+	}
+	hostname := strings.TrimSpace(u.Hostname())
+	if hostname == "" || !targetPattern.MatchString(hostname) || strings.Contains(hostname, "://") {
+		return ""
+	}
+	return hostname
+}
+
+func sanitizeIncidentForAPI(inc domain.Incident) domain.Incident {
+	inc.PrimaryTargetRef = redactConsoleURLs(inc.PrimaryTargetRef)
+	inc.DedupKey = redactConsoleURLs(inc.DedupKey)
+	return inc
+}
+
 func (c *ControlPlane) incidentQueries(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/v1/incidents", func(w http.ResponseWriter, r *http.Request) {
 		openOnly := false
@@ -204,7 +253,11 @@ func (c *ControlPlane) incidentQueries(mux *http.ServeMux) {
 			writeControlError(w, err)
 			return
 		}
-		writeJSON(w, http.StatusOK, incidents)
+		sanitized := make([]domain.Incident, len(incidents))
+		for i, inc := range incidents {
+			sanitized[i] = sanitizeIncidentForAPI(inc)
+		}
+		writeJSON(w, http.StatusOK, sanitized)
 	})
 	mux.HandleFunc("GET /api/v1/incidents/{id}", func(w http.ResponseWriter, r *http.Request) {
 		incident, err := c.GetIncident(r.Context(), r.PathValue("id"))
@@ -212,7 +265,7 @@ func (c *ControlPlane) incidentQueries(mux *http.ServeMux) {
 			writeControlError(w, err)
 			return
 		}
-		writeJSON(w, http.StatusOK, incident)
+		writeJSON(w, http.StatusOK, sanitizeIncidentForAPI(incident))
 	})
 }
 
@@ -223,6 +276,12 @@ func (c *ControlPlane) controlHandler() http.Handler {
 	mux.HandleFunc("POST /api/v1/incidents/{id}/ack", humanHandler(c.AckIncident))
 	mux.HandleFunc("POST /api/v1/incidents/{id}/dismiss", humanHandler(c.DismissIncident))
 	mux.HandleFunc("POST /api/v1/incidents/{id}/takeover", humanHandler(c.TakeoverIncident))
+	mux.HandleFunc("POST /api/v1/incidents/{id}/approve", c.serveApproveIncident)
+	mux.HandleFunc("POST /api/v1/incidents/{id}/reject", c.serveRejectIncident)
+	mux.HandleFunc("GET /api/v1/guardrails", c.serveGuardrails)
+	mux.HandleFunc("POST /api/v1/kill-switch", c.serveKillSwitch)
+	mux.HandleFunc("GET /api/v1/runbooks", c.serveRunbooks)
+	mux.HandleFunc("POST /api/v1/runbooks/{id}/unlock", c.serveUnlockRunbook)
 	mux.HandleFunc("POST /api/v1/backup", c.serveBackup)
 	return mux
 }
@@ -254,14 +313,14 @@ func humanHandler(apply func(context.Context, string, string) (domain.Incident, 
 		}
 		incident, err := apply(r.Context(), r.PathValue("id"), actor)
 		if errors.Is(err, ErrDismissUnverified) {
-			writeJSON(w, http.StatusConflict, incident)
+			writeJSON(w, http.StatusConflict, sanitizeIncidentForAPI(incident))
 			return
 		}
 		if err != nil {
 			writeControlError(w, err)
 			return
 		}
-		writeJSON(w, http.StatusOK, incident)
+		writeJSON(w, http.StatusOK, sanitizeIncidentForAPI(incident))
 	}
 }
 
@@ -298,10 +357,30 @@ func writeControlError(w http.ResponseWriter, err error) {
 	switch {
 	case errors.Is(err, ErrInvalidSignal):
 		writeError(w, http.StatusBadRequest, "invalid signal plane or target")
-	case errors.Is(err, fsm.ErrNotFound):
-		writeError(w, http.StatusNotFound, "incident not found")
+	case errors.Is(err, ErrInvalidCommand):
+		writeError(w, http.StatusBadRequest, "invalid remediation command")
+	case errors.Is(err, fsm.ErrTicketExpired):
+		writeError(w, http.StatusConflict, "approval ticket has expired")
+	case errors.Is(err, fsm.ErrTicketAlreadyDecided):
+		writeError(w, http.StatusConflict, "approval ticket was already decided")
+	case errors.Is(err, ErrTicketMismatch):
+		writeError(w, http.StatusConflict, "approval ticket does not match incident")
+	case errors.Is(err, ErrTicketNotFound):
+		writeError(w, http.StatusConflict, "no open approval ticket for incident")
+	case errors.Is(err, ErrRemediationDisabled):
+		writeError(w, http.StatusConflict, "host remediation is disabled")
+	case errors.Is(err, execute.ErrPolicyDenied):
+		writeError(w, http.StatusConflict, "remediation denied by policy or guardrail")
+	case errors.Is(err, fsm.ErrLeaseConflict):
+		writeError(w, http.StatusConflict, "target lease is currently held")
+	case errors.Is(err, execute.ErrResampleFailed):
+		writeError(w, http.StatusConflict, "target health resample failed")
+	case errors.Is(err, execute.ErrAmbiguous):
+		writeError(w, http.StatusConflict, "execution outcome is ambiguous")
 	case errors.Is(err, fsm.ErrInvalidTransition):
 		writeError(w, http.StatusConflict, "incident state does not allow this action")
+	case errors.Is(err, fsm.ErrNotFound):
+		writeError(w, http.StatusNotFound, "resource not found")
 	default:
 		writeError(w, http.StatusInternalServerError, "control-plane operation failed")
 	}
@@ -316,6 +395,7 @@ func writeError(w http.ResponseWriter, status int, message string) {
 func writeJSON(w http.ResponseWriter, status int, value any) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(value)
 }
@@ -495,6 +575,10 @@ func (c *ControlPlane) Serve(ctx context.Context) error {
 			return err
 		})
 	})
+	sweepInterval := min(interval, 15*time.Second)
+	workers.Go(func() {
+		runPeriodically(workCtx, sweepInterval, "approval ticket sweep", true, c.SweepApprovalTickets)
+	})
 
 	select {
 	case <-ctx.Done():
@@ -521,6 +605,7 @@ func (c *ControlPlane) Serve(ctx context.Context) error {
 		err = errors.Join(err, <-shutdownErrors)
 	}
 	workers.Wait()
+	c.activeRuns.Wait()
 	return err
 }
 
@@ -539,7 +624,7 @@ func runPeriodically(ctx context.Context, interval time.Duration, name string, i
 	defer ticker.Stop()
 	if immediately && ctx.Err() == nil {
 		if err := run(ctx); err != nil && ctx.Err() == nil {
-			slog.Warn(name+" failed", "error", err)
+			slog.Warn(name+" failed", "error", redactConsoleURLs(err.Error()))
 		}
 	}
 	for {
@@ -548,7 +633,7 @@ func runPeriodically(ctx context.Context, interval time.Duration, name string, i
 			return
 		case <-ticker.C:
 			if err := run(ctx); err != nil && ctx.Err() == nil {
-				slog.Warn(name+" failed", "error", err)
+				slog.Warn(name+" failed", "error", redactConsoleURLs(err.Error()))
 			}
 		}
 	}

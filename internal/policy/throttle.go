@@ -2,6 +2,7 @@ package policy
 
 import (
 	"math/rand/v2"
+	"slices"
 	"sync"
 	"time"
 
@@ -98,6 +99,71 @@ func (t *AdaptiveThrottle) rejectProbabilityLocked(at time.Time) float64 {
 		return 1
 	}
 	return p
+}
+
+// Snapshot returns a normalized deep copy (UTC, zero instants dropped, sorted)
+// of the sliding-window attempts and accepts still inside the window at now.
+// It returns nil when the window is empty.
+func (t *AdaptiveThrottle) Snapshot(now time.Time) *domain.ThrottleSnapshot {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.snapshotLocked(now)
+}
+
+// Restore replaces the sliding window with normalized deep copies from snap,
+// discarding entries already outside the window at now. A nil snap clears it.
+func (t *AdaptiveThrottle) Restore(snap *domain.ThrottleSnapshot, now time.Time) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.restoreLocked(snap, now)
+}
+
+// snapshot and restore are the engine-internal entry points called while e.mu
+// is held; they take t.mu (lock order e.mu -> t.mu).
+func (t *AdaptiveThrottle) snapshot(now time.Time) *domain.ThrottleSnapshot {
+	return t.Snapshot(now)
+}
+
+func (t *AdaptiveThrottle) restore(snap *domain.ThrottleSnapshot, now time.Time) {
+	t.Restore(snap, now)
+}
+
+func (t *AdaptiveThrottle) snapshotLocked(now time.Time) *domain.ThrottleSnapshot {
+	t.attempts = pruneTimes(t.attempts, now, t.window)
+	t.accepts = pruneTimes(t.accepts, now, t.window)
+	attempts := normalizeThrottleTimes(t.attempts)
+	accepts := normalizeThrottleTimes(t.accepts)
+	if len(attempts) == 0 && len(accepts) == 0 {
+		return nil
+	}
+	return &domain.ThrottleSnapshot{Attempts: attempts, Accepts: accepts}
+}
+
+func (t *AdaptiveThrottle) restoreLocked(snap *domain.ThrottleSnapshot, now time.Time) {
+	if snap == nil {
+		t.attempts = nil
+		t.accepts = nil
+		return
+	}
+	t.attempts = pruneTimes(normalizeThrottleTimes(snap.Attempts), now, t.window)
+	t.accepts = pruneTimes(normalizeThrottleTimes(snap.Accepts), now, t.window)
+}
+
+// normalizeThrottleTimes returns a freshly allocated, ascending copy of src in
+// UTC with zero instants removed, or nil when nothing remains.
+func normalizeThrottleTimes(src []time.Time) []time.Time {
+	var out []time.Time
+	for _, at := range src {
+		if at.IsZero() {
+			continue
+		}
+		out = append(out, at.UTC())
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	slices.SortFunc(out, func(a, b time.Time) int { return a.Compare(b) })
+	return out
 }
 
 func pruneTimes(ts []time.Time, now time.Time, window time.Duration) []time.Time {

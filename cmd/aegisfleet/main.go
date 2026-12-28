@@ -29,11 +29,17 @@ const usage = `Usage:
   aegisfleet probe --config <path> [--json]
   aegisfleet incident list --config <path> [--open-only] [--json]
   aegisfleet incident show|ack|dismiss|takeover --config <path> --id <id> [--json]
+  aegisfleet incident approve --config <path> --id <id> [--ticket <tid>] [--json]
+  aegisfleet incident reject --config <path> --id <id> [--ticket <tid>] [--reason <text>] [--json]
+  aegisfleet kill-switch status|set|clear --config <path> [--scope fleet|plane|target] [--target <ref>] [--json]
+  aegisfleet runbook list --config <path> [--json]
+  aegisfleet runbook unlock --config <path> --id <runbook-id> [--json]
   aegisfleet backup --config <path> --out <dest>
+  Incident commands also accept a positional incident id.
 `
 
 // version may be set at build time with -ldflags '-X main.version=...'.
-var version = "phase0-stage-b"
+var version = app.DefaultVersion
 
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -88,6 +94,10 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 		return probe(ctx, cfg, *asJSON, stdout)
 	case "incident":
 		return runIncident(ctx, args[1:], stdout, stderr)
+	case "kill-switch":
+		return runKillSwitch(ctx, args[1:], stdout, stderr)
+	case "runbook":
+		return runRunbook(ctx, args[1:], stdout, stderr)
 	case "backup":
 		flags := commandFlags("backup", stderr)
 		config := flags.String("config", "", "YAML configuration path")
@@ -171,7 +181,7 @@ func runIncident(ctx context.Context, args []string, stdout, stderr io.Writer) e
 	}
 	action := args[0]
 	switch action {
-	case "list", "show", "ack", "dismiss", "takeover":
+	case "list", "show", "ack", "dismiss", "takeover", "approve", "reject":
 	default:
 		return fmt.Errorf("unknown incident command %q", action)
 	}
@@ -191,6 +201,13 @@ func runIncident(ctx context.Context, args []string, stdout, stderr io.Writer) e
 		return printIncidents(stdout, incidents, *asJSON)
 	}
 	id := flags.String("id", "", "incident ID")
+	var ticket, reason *string
+	if action == "approve" || action == "reject" {
+		ticket = flags.String("ticket", "", "ticket ID")
+	}
+	if action == "reject" {
+		reason = flags.String("reason", "", "reject reason")
+	}
 	positionals := args[1:]
 	// Notification cards also link to the positional form of incident commands.
 	var positionalID string
@@ -228,6 +245,23 @@ func runIncident(ctx context.Context, args []string, stdout, stderr io.Writer) e
 		}
 		_, err = fmt.Fprint(stdout, dispatch.FormatCardCLI(card))
 		return err
+	}
+	if action == "approve" || action == "reject" {
+		ticketID, rejectReason := "", ""
+		if ticket != nil {
+			ticketID = *ticket
+		}
+		if reason != nil {
+			rejectReason = *reason
+		}
+		inc, err := approveOrRejectIncident(ctx, cfg, action, *id, ticketID, rejectReason, cliActor())
+		if inc.IncidentID == "" {
+			return err
+		}
+		if *asJSON {
+			return errors.Join(err, printJSON(stdout, inc))
+		}
+		return errors.Join(err, printIncidents(stdout, []domain.Incident{inc}, false))
 	}
 	inc, err := actOnIncident(ctx, cfg, action, *id, cliActor())
 	if inc.IncidentID == "" {

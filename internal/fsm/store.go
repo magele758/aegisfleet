@@ -283,6 +283,10 @@ func (s *Store) initSchemaAndGeneration(ctx context.Context) error {
 			}
 		}
 
+		if err := migrateSchemaV2(ctx, tx); err != nil {
+			return fmt.Errorf("fsm: migrate schema v2: %w", err)
+		}
+
 		nowStr := formatTime(s.now())
 		var gen int64
 		err := tx.QueryRowContext(ctx, `SELECT writer_generation FROM schema_meta WHERE id = 1`).Scan(&gen)

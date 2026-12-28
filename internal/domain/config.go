@@ -3,6 +3,7 @@ package domain
 import (
 	"fmt"
 	"math"
+	"net/url"
 	"os"
 	"strings"
 	"time"
@@ -26,6 +27,8 @@ type AegisConfig struct {
 	Advisor         AdvisorCfg      `yaml:"advisor" json:"advisor"`
 	Dispatch        DispatchCfg     `yaml:"dispatch" json:"dispatch"`
 	Watchdog        WatchdogCfg     `yaml:"watchdog" json:"watchdog"`
+	ConsoleBaseURL  string          `yaml:"console_base_url,omitempty" json:"console_base_url,omitempty"`
+	Remediation     RemediationCfg  `yaml:"remediation,omitempty" json:"remediation,omitempty"`
 }
 
 // HostTargetCfg describes a managed Tailscale/SSH host target.
@@ -180,6 +183,9 @@ func (c *AegisConfig) ApplyDefaults() {
 	if c.Watchdog.IntervalSec <= 0 {
 		c.Watchdog.IntervalSec = 60
 	}
+	if strings.TrimSpace(c.Remediation.RunbooksDir) == "" {
+		c.Remediation.RunbooksDir = "./runbooks"
+	}
 	for i := range c.Hosts {
 		if c.Hosts[i].DiskWarnPercent <= 0 {
 			c.Hosts[i].DiskWarnPercent = 90
@@ -242,6 +248,24 @@ func (c AegisConfig) Validate() error {
 	for _, k := range c.Clusters {
 		if k.Name == "" {
 			return fmt.Errorf("cluster target requires non-empty name")
+		}
+	}
+	if raw := strings.TrimSpace(c.ConsoleBaseURL); raw != "" {
+		parsed, err := url.Parse(raw)
+		if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" ||
+			parsed.User != nil || parsed.RawQuery != "" || parsed.ForceQuery || parsed.Fragment != "" ||
+			strings.ContainsAny(raw, "?#") {
+			return fmt.Errorf("invalid console_base_url (must be http/https origin/path URL without credentials, query, or fragment)")
+		}
+	}
+	for i, al := range c.Remediation.Allowlists {
+		if strings.TrimSpace(al.TargetRef) == "" || strings.TrimSpace(al.RunbookID) == "" || strings.TrimSpace(al.RunbookVersion) == "" {
+			return fmt.Errorf("remediation.allowlists[%d] requires target_ref, runbook_id, and runbook_version", i)
+		}
+		switch al.MaxAutonomy {
+		case AutonomyL1, AutonomyL2, AutonomyL3:
+		default:
+			return fmt.Errorf("remediation.allowlists[%d]: invalid max_autonomy %q (allowed: L1, L2, L3)", i, al.MaxAutonomy)
 		}
 	}
 	return nil

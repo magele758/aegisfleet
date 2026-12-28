@@ -646,6 +646,7 @@ func TestAllKeepsOtherEvidenceWhenACollectorFails(t *testing.T) {
 		{linuxDestination, "df -P /"}:                                          {output: linuxDisk},
 		{linuxDestination, "df -Pi /"}:                                         {output: linuxInodes},
 		{linuxDestination, "systemctl show --property=ActiveState -- " + unit}: {output: "ActiveState=failed\n"},
+		{linuxDestination, systemdRestartsCmd(unit)}:                           {output: ""},
 		{linuxDestination, failedUnitsCmd}:                                     {output: unit + " loaded failed failed A\n"},
 		{linuxDestination, dockerListCmd}:                                      {err: dockerErr},
 		{linuxDestination, "ss -tln"}:                                          {output: linuxListeners},
@@ -659,6 +660,7 @@ func TestAllKeepsOtherEvidenceWhenACollectorFails(t *testing.T) {
 	assertFact(t, result, "evidence.disk.usedPercent", 79, false)
 	assertFact(t, result, "evidence.disk.inodeUsedPercent", 90, false)
 	assertFact(t, result, "evidence.systemd.unitState", "failed", false)
+	assertFact(t, result, "evidence.systemd.restartsIn600s", nil, true)
 	assertFact(t, result, "evidence.systemd.failedCount", 1, false)
 	assertFact(t, result, "evidence.tunnel.portOpen", true, false)
 	assertFact(t, result, "evidence.tailscale.path", "derp", false)
@@ -854,5 +856,79 @@ func TestFailedObservationDoesNotPublishFalseHealthFacts(t *testing.T) {
 				t.Errorf("%s published an available fact after a failed observation: %#v", req.ProbeKind, fact)
 			}
 		}
+	}
+}
+
+func systemdRestartsCmd(unit string) string {
+	return "journalctl --system --no-pager --quiet --since=-600s --output=json --output-fields=MESSAGE_ID _PID=1 UNIT=" +
+		unit + " MESSAGE_ID=" + systemdUnitStartedMessageID
+}
+
+func TestSystemdProbeReportsRestartsIn600s(t *testing.T) {
+	const (
+		unit  = "aegis-tunnel@build.service"
+		field = "evidence.systemd.restartsIn600s"
+	)
+	host := linuxHost()
+	host.SSHHost = "aegis@systemd-node.example.invalid"
+	dest := host.SSHHost
+	for _, tc := range []struct {
+		name        string
+		journal     commandFixture
+		want        any
+		unavailable bool
+	}{
+		{
+			name:        "empty journal fails closed as unavailable",
+			journal:     commandFixture{output: ""},
+			want:        nil,
+			unavailable: true,
+		},
+		{
+			name: "two restarts",
+			journal: commandFixture{output: strings.Join([]string{
+				`{"__CURSOR":"c1","__REALTIME_TIMESTAMP":"1700000000000000","MESSAGE_ID":"` + systemdUnitStartedMessageID + `"}`,
+				"",
+				`{"__CURSOR":"c2","MESSAGE_ID":"` + systemdUnitStartedMessageID + `"}`,
+			}, "\n") + "\n"},
+			want:        2,
+			unavailable: false,
+		},
+		{
+			name:        "journalctl failure",
+			journal:     commandFixture{err: errors.New("permission denied")},
+			want:        nil,
+			unavailable: true,
+		},
+		{
+			name:        "malformed JSON line",
+			journal:     commandFixture{output: `{"MESSAGE_ID":"` + systemdUnitStartedMessageID + `"}` + "\n{not-json\n"},
+			want:        nil,
+			unavailable: true,
+		},
+		{
+			name:        "unexpected MESSAGE_ID",
+			journal:     commandFixture{output: `{"MESSAGE_ID":"00000000000000000000000000000000"}` + "\n"},
+			want:        nil,
+			unavailable: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			runner := &fixtureRunner{fixtures: map[fixtureCommand]commandFixture{
+				{dest, "systemctl show --property=ActiveState -- " + unit}: {output: "ActiveState=active\n"},
+				{dest, systemdRestartsCmd(unit)}:                           tc.journal,
+				{dest, failedUnitsCmd}:                                     {output: ""},
+			}}
+			result := probe(t, NewAdapter([]domain.HostTargetCfg{host}, runner), request(host.Name, "systemd", map[string]string{"unit": unit}))
+			assertFact(t, result, "evidence.systemd.unitState", "active", false)
+			assertFact(t, result, "evidence.systemd.failedCount", 0, false)
+			fact := assertFactTrust(t, result, field, tc.want, tc.unavailable, domain.TrustAuthenticatedProbe)
+			if wantRef := "host:systemd/tailscale-linux-nodes/" + unit; fact.TargetRef != wantRef {
+				t.Errorf("%s ref = %q, want %q", field, fact.TargetRef, wantRef)
+			}
+			if result.Truncated || strings.Contains(string(result.RawSnapshot), systemdUnitStartedMessageID) {
+				t.Errorf("journalctl output polluted RawSnapshot: %q", result.RawSnapshot)
+			}
+		})
 	}
 }

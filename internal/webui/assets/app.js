@@ -22,7 +22,11 @@ const state = {
   selected: null,
   selectionSeq: 0,
   card: null,
-  events: [],
+  guardrails: null,
+  guardrailSeq: 0,
+  incidentSeq: 0,
+  pendingIncidents: new Set(),
+  pendingGuards: new Set(),
   scope: 'all',
   pollAt: null,
   refreshTimer: null,
@@ -107,6 +111,32 @@ function updateTokenButton() {
   if (label) label.textContent = state.token ? 'Token set' : 'Operator token';
 }
 
+function operatorInput(input) {
+  input.value = sessionStorage.getItem('aegis.operator-actor') || 'operator';
+  input.addEventListener('change', () => {
+    const actor = input.value.trim();
+    if (!actor) return;
+    sessionStorage.setItem('aegis.operator-actor', actor);
+    const other = $(input.id === 'action-actor' ? 'guardrail-actor' : 'action-actor');
+    if (other) other.value = actor;
+  });
+}
+
+function digestLabel(digest) {
+  const value = text(digest);
+  const label = node('span', 'mono', value.length > 19 ? `${value.slice(0, 19)}…` : value);
+  label.title = value;
+  return label;
+}
+
+function showMutationError(error) {
+  feedback(safeError(error), true);
+  if (error instanceof APIError && error.status === 401) {
+    drawer(true);
+    setText('token-feedback', 'Operator token required to authorize protected actions.');
+  }
+}
+
 function renderOverview(data) {
   state.overview = data;
   setText('hub-id', data.hub_id, 'hub');
@@ -116,7 +146,11 @@ function renderOverview(data) {
 
   const ceiling = text(data.autonomy_ceiling, 'L1');
   setText('ceiling-badge', `${ceiling} CEILING`);
-  setText('runtime-ceiling', `${ceiling} · Human supervised`);
+  const mode = data.remediation_enabled ? 'Host remediation' : 'Read-only';
+  setText('runtime-ceiling', `${ceiling} · ${mode}`);
+  setText('safety-boundary', `${mode} · ${ceiling}`);
+  updateKillWarning();
+  updateTicket();
 
   const counts = data.incident_counts || {};
   setText('kpi-incidents', counts.open ?? 0);
@@ -132,7 +166,7 @@ function renderOverview(data) {
   setText('kpi-outbox', `${out.delivered ?? 0}/${out.total ?? 0}`);
   setText('kpi-outbox-foot', `${out.failed ?? 0} failed · ${out.ambiguous_sent ?? 0} quarantined`);
 
-  setText('kpi-guardrails', data.auth_required ? 'L1 · Token' : 'L1 · Local');
+  setText('kpi-guardrails', `${ceiling} · ${data.auth_required ? 'Token' : 'Local'}`);
   setText(
     'kpi-guardrails-foot',
     `Cedar PEP active · snitch ${data.watchdog?.snitch_configured ? 'configured' : 'unconfigured'}`
@@ -174,6 +208,12 @@ function renderOverview(data) {
     ['GET', '/api/v1/overview'],
     ['GET', '/api/v1/incidents'],
     ['GET', '/api/v1/outbox'],
+    ['GET', '/api/v1/guardrails'],
+    ['GET', '/api/v1/runbooks'],
+    ['POST', '/api/v1/incidents/{id}/approve'],
+    ['POST', '/api/v1/incidents/{id}/reject'],
+    ['POST', '/api/v1/kill-switch'],
+    ['POST', '/api/v1/runbooks/{id}/unlock'],
     ['POST', '/api/v1/probe'],
   ].forEach(([method, path]) => {
     const row = node('div', 'endpoint-row');
@@ -182,6 +222,340 @@ function renderOverview(data) {
   });
 
   renderResources(hosts, clusters);
+}
+
+function isKillActive(value) {
+  return Boolean(value) && value !== 'clear';
+}
+
+function ownKill(map, key) {
+  return map && typeof map === 'object' && typeof key === 'string' && key && Object.hasOwn(map, key) ? map[key] : '';
+}
+
+function planeKillActive(kill, plane) {
+  if (!kill || !kill.planes || typeof kill.planes !== 'object') return false;
+  const want = String(plane || '').trim().toLowerCase();
+  if (!want) return false;
+  for (const [key, value] of Object.entries(kill.planes)) {
+    if (Object.hasOwn(kill.planes, key) && key.trim().toLowerCase() === want && isKillActive(value)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function uniqueRoleHostMap() {
+  const map = new Map();
+  for (const host of arrayOrEmpty(state.overview?.hosts)) {
+    const role = typeof host?.role === 'string' ? host.role.trim().toLowerCase() : '';
+    const name = typeof host?.name === 'string' ? host.name.trim().toLowerCase() : '';
+    if (!role) continue;
+    if (!map.has(role)) {
+      map.set(role, name);
+    } else if (map.get(role) !== name || !name) {
+      map.set(role, '');
+    }
+  }
+  for (const [role, name] of map) {
+    if (!name) map.delete(role);
+  }
+  return map;
+}
+
+function decodeHostSegment(raw) {
+  if (typeof raw !== 'string' || !raw) return '';
+  let decoded;
+  try {
+    decoded = decodeURIComponent(raw);
+  } catch {
+    return '';
+  }
+  decoded = decoded.trim();
+  if (!decoded || decoded.includes('/')) return '';
+  return decoded;
+}
+
+function extractScopeCandidates(rawScope, roleMap) {
+  const candidates = new Set();
+  if (typeof rawScope !== 'string' || !rawScope) return candidates;
+  const at = rawScope.indexOf('@');
+  if (at >= 0) {
+    const host = decodeHostSegment(rawScope.slice(at + 1)).toLowerCase();
+    if (host) candidates.add(host);
+    return candidates;
+  }
+  const scope = decodeHostSegment(rawScope).toLowerCase();
+  if (!scope) return candidates;
+  candidates.add(scope);
+  const mapped = roleMap?.get(scope);
+  if (mapped) candidates.add(mapped);
+  return candidates;
+}
+
+function hostKillScope(targetRef) {
+  if (typeof targetRef !== 'string') return '';
+  const trimmed = targetRef.trim();
+  if (!/^host:/i.test(trimmed)) return '';
+  const parts = trimmed.slice('host:'.length).split('/');
+  if (parts.length === 1) {
+    return decodeHostSegment(parts[0]);
+  }
+  if (parts.length === 2) {
+    const [kind, rawScope] = parts;
+    if (!kind || !rawScope) return '';
+    if (kind.toLowerCase() === 'host') return decodeHostSegment(rawScope);
+    const at = rawScope.indexOf('@');
+    return decodeHostSegment(at >= 0 ? rawScope.slice(at + 1) : rawScope);
+  }
+  if (parts.length === 3) {
+    const [kind, rawScope, name] = parts;
+    if (!kind || !rawScope.trim() || !name) return '';
+    if (kind.toLowerCase() === 'host') return decodeHostSegment(name);
+    const at = rawScope.indexOf('@');
+    return decodeHostSegment(at >= 0 ? rawScope.slice(at + 1) : rawScope);
+  }
+  return '';
+}
+
+function hostIdentityCandidates(plane, targetRef, roleMap) {
+  const candidates = new Set();
+  if (typeof targetRef !== 'string') return candidates;
+  const trimmed = targetRef.trim();
+  if (!trimmed) return candidates;
+  if (!/^host:/i.test(trimmed)) {
+    if (String(plane || '').trim().toLowerCase() === 'host' && !trimmed.includes(':') && !trimmed.includes('/')) {
+      candidates.add(trimmed.toLowerCase());
+    }
+    return candidates;
+  }
+  const parts = trimmed.slice('host:'.length).split('/');
+  if (parts.length === 1) {
+    const host = decodeHostSegment(parts[0]).toLowerCase();
+    if (host) candidates.add(host);
+    return candidates;
+  }
+  if (parts.length === 2) {
+    const [kind, rawScope] = parts;
+    if (!kind || !rawScope) return candidates;
+    if (kind.toLowerCase() === 'host') {
+      const host = decodeHostSegment(rawScope).toLowerCase();
+      if (host) candidates.add(host);
+      return candidates;
+    }
+    return extractScopeCandidates(rawScope, roleMap);
+  }
+  if (parts.length === 3) {
+    const [kind, rawScope, name] = parts;
+    if (!kind || !rawScope.trim() || !name) return candidates;
+    if (kind.toLowerCase() === 'host') {
+      const host = decodeHostSegment(name).toLowerCase();
+      if (host) candidates.add(host);
+      return candidates;
+    }
+    return extractScopeCandidates(rawScope, roleMap);
+  }
+  return candidates;
+}
+
+function hostLevelKillIdentity(key) {
+  if (typeof key !== 'string') return '';
+  const trimmed = key.trim();
+  if (!trimmed) return '';
+  if (!/^host:/i.test(trimmed)) {
+    return !trimmed.includes(':') && !trimmed.includes('/') ? trimmed.toLowerCase() : '';
+  }
+  const parts = trimmed.slice('host:'.length).split('/');
+  if (parts.length === 1) {
+    return decodeHostSegment(parts[0]).toLowerCase();
+  }
+  if (parts.length === 2 && parts[0].toLowerCase() === 'host' && parts[1]) {
+    return decodeHostSegment(parts[1]).toLowerCase();
+  }
+  if (parts.length === 3 && parts[0].toLowerCase() === 'host' && parts[1].trim() && parts[2]) {
+    return decodeHostSegment(parts[2]).toLowerCase();
+  }
+  return '';
+}
+
+function parseHostResource(ref, roleMap) {
+  if (typeof ref !== 'string') return null;
+  const trimmed = ref.trim();
+  if (!/^host:/i.test(trimmed)) return null;
+  const parts = trimmed.slice('host:'.length).split('/');
+  if (parts.length === 2) {
+    const [rawKind, rawName] = parts;
+    const kind = rawKind.trim().toLowerCase();
+    const name = decodeHostSegment(rawName);
+    if (!kind || kind === 'host' || !name) return null;
+    return { kind, scopes: new Set(), name };
+  }
+  if (parts.length !== 3) return null;
+  const [rawKind, rawScope, rawName] = parts;
+  const kind = rawKind.trim().toLowerCase();
+  const name = decodeHostSegment(rawName);
+  if (!kind || !rawScope.trim() || !name || kind === 'host') return null;
+  const scopes = extractScopeCandidates(rawScope, roleMap);
+  if (scopes.size === 0) return null;
+  return { kind, scopes, name };
+}
+
+function targetKillActive(kill, targetRef, plane) {
+  if (!kill || !kill.targets || typeof kill.targets !== 'object' || typeof targetRef !== 'string') return false;
+  const trimmedRef = targetRef.trim();
+  if (!trimmedRef) return false;
+  if (isKillActive(ownKill(kill.targets, targetRef)) || isKillActive(ownKill(kill.targets, trimmedRef))) {
+    return true;
+  }
+  const roleMap = uniqueRoleHostMap();
+  const targetHosts = hostIdentityCandidates(plane, trimmedRef, roleMap);
+  const targetResource = parseHostResource(trimmedRef, roleMap);
+
+  for (const [key, value] of Object.entries(kill.targets)) {
+    if (!Object.hasOwn(kill.targets, key) || !isKillActive(value)) continue;
+    const trimmedKey = key.trim();
+    if (!trimmedKey) continue;
+    if (trimmedKey === trimmedRef) return true;
+    if (targetHosts.size > 0) {
+      const killHost = hostLevelKillIdentity(trimmedKey);
+      if (killHost && targetHosts.has(killHost)) return true;
+    }
+    if (targetResource) {
+      const keyResource = parseHostResource(trimmedKey, roleMap);
+      if (keyResource && keyResource.kind === targetResource.kind && keyResource.name === targetResource.name) {
+        if (keyResource.scopes.size === 0 && targetResource.scopes.size === 0) return true;
+        for (const scope of keyResource.scopes) {
+          if (targetResource.scopes.has(scope)) return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
+function updateKillWarning() {
+  const active = state.guardrails?.kill_switch?.active ?? state.overview?.kill_switch_active;
+  $('kill-switch-badge').classList.toggle('hidden', !active);
+}
+
+function renderGuardrails(data) {
+  if (!data?.kill_switch || typeof data.kill_switch !== 'object') {
+    state.guardrails = null;
+    updateKillWarning();
+    updateTicket();
+    $('fleet-switch').disabled = true;
+    $('guardrail-status').className = 'badge badge-amber';
+    setText('guardrail-status', 'Status unavailable');
+    $('kill-scopes').replaceChildren(node('p', 'error-text', 'Kill-Switch status unavailable.'));
+    return;
+  }
+  state.guardrails = data;
+  updateKillWarning();
+  updateTicket();
+  const kill = data.kill_switch;
+  const status = $('guardrail-status');
+  status.className = `badge ${kill.active ? 'badge-red' : 'badge-green'}`;
+  status.textContent = kill.active ? 'Kill-Switch active' : 'Kill-Switch clear';
+  const frozen = isKillActive(kill.fleet);
+  const button = $('fleet-switch');
+  button.textContent = frozen ? 'Clear Freeze' : 'Freeze Fleet';
+  button.className = `button ${frozen ? 'button-secondary' : 'button-danger'}`;
+  button.disabled = state.pendingGuards.has('/api/v1/kill-switch');
+
+  const scope = (label, names) => {
+    const row = node('div', 'kill-scope');
+    row.append(node('strong', '', label), node('span', names.length ? 'error-text' : 'muted', names.join(', ') || 'Clear'));
+    return row;
+  };
+  const frozenKeys = (map) => Object.entries(map || {}).filter(([, value]) => isKillActive(value)).map(([key]) => key);
+  $('kill-scopes').replaceChildren(
+    scope('Fleet', frozen ? ['Frozen'] : []),
+    scope('Frozen planes', frozenKeys(kill.planes)),
+    scope('Frozen targets', frozenKeys(kill.targets))
+  );
+}
+
+function renderRunbooks(runbooks) {
+  setText('runbook-count', runbooks.length);
+  $('runbook-empty').classList.toggle('hidden', runbooks.length !== 0);
+  setText('runbook-empty', 'No runbooks registered.');
+  const rows = runbooks.map((book) => {
+    const row = node('tr');
+    const name = node('th', '', book.runbook_id);
+    name.scope = 'row';
+    name.append(node('small', 'mono', `@${text(book.version)}`));
+    const digest = node('td');
+    digest.append(digestLabel(book.digest));
+    const status = node('td');
+    status.append(node('span', `badge ${book.enabled ? 'badge-green' : 'badge-neutral'}`, book.enabled ? 'Enabled' : 'Disabled'));
+    const action = node('td');
+    if (book.l3_locked) {
+      status.append(node('span', 'badge badge-amber', 'L3 locked'));
+      const path = `/api/v1/runbooks/${encodeURIComponent(book.runbook_id)}/unlock`;
+      const unlock = node('button', 'button button-secondary', 'Unlock L3');
+      unlock.type = 'button';
+      unlock.disabled = state.pendingGuards.has(path);
+      unlock.addEventListener('click', () => {
+        if (window.confirm(`Unlock L3 for ${book.runbook_id}? Allowlisted targets may resume automatic execution.`)) {
+          mutateGuardrail(path, {}, unlock, `L3 unlocked for ${book.runbook_id}`);
+        }
+      });
+      action.append(unlock);
+    } else {
+      action.textContent = '—';
+    }
+    row.append(name, node('td', '', book.plane), node('td', '', book.risk), node('td', '', book.autonomy_ceiling),
+      node('td', '', text(book.rollback_kind)), digest, status, action);
+    return row;
+  });
+  $('runbook-body').replaceChildren(...rows);
+}
+
+async function loadGuardrails() {
+  const seq = ++state.guardrailSeq;
+  const guardrails = api('/api/v1/guardrails').then((data) => {
+    if (seq === state.guardrailSeq) renderGuardrails(data);
+  }).catch((error) => {
+    if (seq !== state.guardrailSeq) return;
+    state.guardrails = null;
+    updateKillWarning();
+    updateTicket();
+    $('fleet-switch').disabled = true;
+    $('guardrail-status').className = 'badge badge-amber';
+    setText('guardrail-status', 'Status unavailable');
+    $('kill-scopes').replaceChildren(node('p', 'error-text', safeError(error)));
+  });
+  const runbooks = api('/api/v1/runbooks').then((books) => {
+    if (seq === state.guardrailSeq) renderRunbooks(books);
+  }).catch((error) => {
+    if (seq !== state.guardrailSeq) return;
+    renderRunbooks([]);
+    setText('runbook-count', '—');
+    setText('runbook-empty', `Unable to load runbooks: ${safeError(error)}`);
+  });
+  await Promise.all([guardrails, runbooks]);
+}
+
+async function mutateGuardrail(path, command, button, message) {
+  const actor = $('guardrail-actor').value.trim();
+  if (!actor) {
+    feedback('Enter an operator identity before acting.', true);
+    $('guardrail-actor').focus();
+    return;
+  }
+  if (state.pendingGuards.has(path)) return;
+  state.pendingGuards.add(path);
+  button.disabled = true;
+  try {
+    const data = await api(path, { method: 'POST', body: JSON.stringify({ actor, ...command }) });
+    renderGuardrails(data);
+    renderRunbooks(data.runbooks);
+    feedback(message);
+  } catch (error) {
+    showMutationError(error);
+  } finally {
+    state.pendingGuards.delete(path);
+    await Promise.all([loadGuardrails(), loadOverview()]);
+  }
 }
 
 async function checkReady() {
@@ -330,7 +704,10 @@ function showDetailEmpty(heading, body) {
 
 async function selectIncident(id) {
   const seq = ++state.selectionSeq;
+  const previousTicket = state.card?.approval?.ticket_id;
+  const reason = $('reject-reason')?.value;
   state.selected = id;
+  state.card = null;
   renderIncidents();
   const detail = $('incident-detail');
   detail.className = 'incident-detail-content';
@@ -342,10 +719,11 @@ async function selectIncident(id) {
       api(`/api/v1/incidents/${encodeURIComponent(id)}/events`),
     ]);
     if (seq !== state.selectionSeq) return;
-    state.selected = id;
     state.card = card;
-    state.events = arrayOrEmpty(events);
-    renderDetail(incident, card, state.events);
+    renderDetail(incident, card, arrayOrEmpty(events));
+    if (reason && previousTicket === card.approval?.ticket_id && $('reject-reason')) {
+      $('reject-reason').value = reason;
+    }
   } catch (error) {
     if (seq !== state.selectionSeq) return;
     detail.className = 'detail-empty';
@@ -362,6 +740,104 @@ function factBox(label, value) {
   return box;
 }
 
+function canApprove(incident, card) {
+  return incident.plane === 'host' && card.plane === 'host' &&
+    ['L2', 'L3'].includes(incident.autonomy_ceiling) && ['L2', 'L3'].includes(card.autonomy) &&
+    incident.risk !== 'R3' && ['R1', 'R2'].includes(card.risk) && arrayOrEmpty(card.actions).includes('approve');
+}
+
+function updateTicket() {
+  const countdown = $('ticket-countdown');
+  const card = state.card;
+  const ticket = card?.approval;
+  if (!countdown || !ticket) return;
+  const remaining = Math.ceil((Number(countdown.dataset.expires) - Date.now()) / 1000);
+  const valid = !ticket.decision && remaining > 0 && ticket.ticket_id?.trim();
+  const minutes = Math.floor(remaining / 60);
+  countdown.textContent = ticket.decision || (remaining > 0
+    ? `Expires in ${minutes}:${String(remaining % 60).padStart(2, '0')}`
+    : Number.isFinite(remaining) ? 'Expired' : 'Expiry unavailable');
+  const busy = state.pendingIncidents.has(card.incident_id);
+  const reject = $('reject-plan');
+  if (reject) reject.disabled = busy || !valid;
+  const approve = $('approve-plan');
+  if (!approve) return;
+  const kill = state.guardrails?.kill_switch;
+  let block = '';
+  if (!kill) block = 'Waiting for guardrail status.';
+  else if (!state.guardrails.remediation_enabled) block = 'Host remediation is disabled.';
+  else if (isKillActive(kill.fleet) || planeKillActive(kill, card.plane) || targetKillActive(kill, card.target_ref, card.plane)) {
+    block = 'Kill-Switch active for this target. Approval paused.';
+  }
+  approve.disabled = busy || !valid || !!block;
+  const note = $('ticket-note');
+  if (note.textContent !== block) {
+    note.textContent = block;
+    note.classList.toggle('hidden', !block);
+  }
+}
+
+function approvalTicket(incident, card, actorLabel, feedbackEl) {
+  const ticket = card.approval;
+  const section = node('section', 'approval-ticket');
+  const heading = node('div', 'ticket-heading');
+  heading.append(node('h3', '', 'Approval Ticket'));
+  if (ticket.reminded_at) {
+    const reminder = node('span', 'badge badge-amber', 'Reminder sent');
+    reminder.title = dateLabel(ticket.reminded_at);
+    heading.append(reminder);
+  }
+  const countdown = node('time', 'ticket-countdown');
+  countdown.id = 'ticket-countdown';
+  countdown.dateTime = ticket.expires_at;
+  countdown.dataset.expires = Date.parse(ticket.expires_at);
+  countdown.title = dateLabel(ticket.expires_at);
+  heading.append(countdown);
+  const facts = node('dl', 'ticket-facts');
+  for (const [label, value] of [
+    ['Runbook', `${ticket.runbook_id}@${ticket.runbook_version}`],
+    ['Action', ticket.action_kind],
+    ['Dry-run digest', digestLabel(ticket.dry_run_digest)],
+    ['Ticket ID', ticket.ticket_id],
+  ]) {
+    const pair = node('div');
+    const detail = node('dd');
+    detail.append(value);
+    pair.append(node('dt', '', label), detail);
+    facts.append(pair);
+  }
+  const controls = node('div', 'ticket-actions');
+  controls.append(actorLabel);
+  const reason = node('input');
+  reason.type = 'text';
+  reason.id = 'reject-reason';
+  const rejectAllowed = arrayOrEmpty(card.actions).includes('reject');
+  if (rejectAllowed) {
+    const label = node('label', 'actor-label', 'Rejection reason (optional)');
+    label.append(reason);
+    controls.append(label);
+  }
+  function decision(action, label, style) {
+    const button = node('button', `button ${style}`, label);
+    button.type = 'button';
+    button.id = `${action}-plan`;
+    button.addEventListener('click', () => {
+      updateTicket();
+      if (button.disabled) return;
+      const command = { ticket_id: ticket.ticket_id };
+      if (action === 'reject' && reason.value.trim()) command.reason = reason.value.trim();
+      mutateIncident(incident.incident_id, action, command);
+    });
+    controls.append(button);
+  }
+  if (canApprove(incident, card)) decision('approve', 'Approve plan', 'button-primary');
+  if (rejectAllowed) decision('reject', 'Reject plan', 'button-secondary');
+  const note = node('p', 'error-text hidden');
+  note.id = 'ticket-note';
+  section.append(heading, facts, controls, note, feedbackEl);
+  return section;
+}
+
 function renderDetail(incident, card, events) {
   const root = $('incident-detail');
   root.className = 'incident-detail-content';
@@ -376,7 +852,7 @@ function renderDetail(incident, card, events) {
   const badges = node('div', 'detail-badges');
   badges.append(
     node('span', `incident-state ${stateClass(incident.state)}`, text(incident.state)),
-    node('span', `risk-badge ${riskClass(incident.risk)}`, text(incident.risk, 'R?')),
+    node('span', `risk-badge ${riskClass(card.risk || incident.risk)}`, text(card.risk || incident.risk, 'R?')),
     node('span', 'badge badge-blue', text(card?.autonomy || incident.autonomy_ceiling, 'L1')),
     node('span', 'badge badge-neutral', text(card?.dispatch_target || incident.dispatch_target, 'HUMAN_TICKET'))
   );
@@ -389,8 +865,9 @@ function renderDetail(incident, card, events) {
     node('p', 'detail-summary', card?.summary || 'No structured diagnosis summary recorded yet.')
   );
   const facts = node('div', 'detail-facts');
-  const actionsText = arrayOrEmpty(card?.actions).join(' · ') || 'ack · takeover · dismiss';
-  const planText = card?.dry_run_summary || card?.post_check_plan || card?.abstain_reason || 'Read-only observation (L1)';
+  const actionsText = arrayOrEmpty(card.actions).filter((action) => action !== 'approve' || canApprove(incident, card)).join(' · ');
+  const planText = card.dry_run_summary || card.post_check_plan || card.abstain_reason ||
+    (card.approval ? card.approval.action_kind : 'No plan recorded');
   facts.append(
     factBox('Target', card?.target_ref || incident.primary_target_ref),
     factBox('Plan / Dry-run', planText),
@@ -453,9 +930,18 @@ function renderDetail(incident, card, events) {
   actor.id = 'action-actor';
   actor.autocomplete = 'username';
   actor.placeholder = 'operator';
-  actor.value = sessionStorage.getItem('aegis.operator-actor') || 'operator';
+  operatorInput(actor);
   actorLabel.append(actor);
-  actions.append(actorLabel);
+  const feedbackEl = node('div', 'action-feedback');
+  feedbackEl.setAttribute('role', 'status');
+  const ticket = incident.state === 'AWAITING_APPROVAL' && card.state === incident.state &&
+    card.incident_id === incident.incident_id && card.approval;
+  if (ticket) {
+    head.after(approvalTicket(incident, card, actorLabel, feedbackEl));
+    updateTicket();
+  } else {
+    actions.append(actorLabel);
+  }
 
   const buttons = node('div', 'action-buttons');
   const isTerminal = terminalStates.has(incident.state);
@@ -466,26 +952,27 @@ function renderDetail(incident, card, events) {
   ].forEach(([action, label, cls]) => {
     const button = node('button', `button ${cls}`, label);
     button.type = 'button';
-    if (isTerminal) {
-      button.disabled = true;
-      button.title = `Incident is in terminal state ${incident.state}`;
-    }
-    button.addEventListener('click', () => mutateIncident(incident.incident_id, action, button));
+    button.disabled = isTerminal || state.pendingIncidents.has(incident.incident_id);
+    if (isTerminal) button.title = `Incident is in terminal state ${incident.state}`;
+    button.addEventListener('click', () => mutateIncident(incident.incident_id, action));
     buttons.append(button);
   });
-  actions.append(buttons, node('div', 'action-feedback'));
+  actions.append(buttons);
+  if (!ticket) actions.append(feedbackEl);
   root.append(actions);
 
   const timeline = node('section', 'detail-section timeline-section');
   timeline.append(node('h3', '', '10-state FSM progress'));
-  const currentIndex = fsmStates.indexOf(incident.state);
+  const visited = new Set(events.map((event) => event.from_state));
   const rail = node('ol', 'fsm-rail');
-  fsmStates.forEach((name, index) => {
-    const step = node(
-      'li',
-      `fsm-step${name === incident.state ? ' current' : ''}${currentIndex >= 0 && index < currentIndex ? ' passed' : ''}`,
-      name
-    );
+  fsmStates.forEach((name) => {
+    const step = node('li', 'fsm-step', name);
+    if (name === incident.state) {
+      step.classList.add('current', stateClass(name));
+      step.setAttribute('aria-current', 'step');
+    } else if (visited.has(name)) {
+      step.classList.add('passed');
+    }
     step.title = name;
     rail.append(step);
   });
@@ -517,7 +1004,8 @@ function renderDetail(incident, card, events) {
   root.append(timeline);
 }
 
-async function mutateIncident(id, action, button) {
+async function mutateIncident(id, action, command = {}) {
+  if (state.pendingIncidents.has(id)) return;
   const actor = $('action-actor').value.trim();
   const feedbackEl = $('incident-detail').querySelector('.action-feedback');
   if (!actor) {
@@ -525,36 +1013,27 @@ async function mutateIncident(id, action, button) {
     feedbackEl.textContent = 'Enter an operator identity before acting.';
     return;
   }
-  button.disabled = true;
+  state.pendingIncidents.add(id);
+  $('incident-detail').querySelectorAll('button').forEach((button) => { button.disabled = true; });
   feedbackEl.className = 'action-feedback';
   feedbackEl.textContent = 'Submitting protected action…';
   try {
-    await api(`/api/v1/incidents/${encodeURIComponent(id)}/${action}`, {
+    const result = await api(`/api/v1/incidents/${encodeURIComponent(id)}/${action}`, {
       method: 'POST',
-      body: JSON.stringify({ actor }),
+      body: JSON.stringify({ actor, ...command }),
     });
-    sessionStorage.setItem('aegis.operator-actor', actor);
-    feedbackEl.className = 'action-feedback success';
-    feedbackEl.textContent = `${action[0].toUpperCase() + action.slice(1)} recorded for ${actor}.`;
-    feedback(`${action.toUpperCase()} recorded on ${id}`);
-    await refresh();
-    if (state.selected) await selectIncident(id);
+    feedback(`${action.toUpperCase()} recorded on ${id} · ${result.state}`);
   } catch (error) {
-    feedbackEl.className = 'action-feedback error';
     if (error instanceof APIError && error.status === 409 && action === 'dismiss') {
-      feedbackEl.textContent = 'Dismiss rejected: incident is not verified resolved and was escalated for human review.';
       feedback(`DISMISS escalated ${id} (verification required)`, true);
-      await refresh();
-      if (state.selected === id) await selectIncident(id);
     } else {
-      feedbackEl.textContent = safeError(error);
-      if (error instanceof APIError && error.status === 401) {
-        drawer(true);
-        setText('token-feedback', 'Operator token required to authorize protected actions.');
-      }
+      showMutationError(error);
     }
   } finally {
-    button.disabled = false;
+    // Even a failed execution may have consumed the ticket or rolled back.
+    state.pendingIncidents.delete(id);
+    if (state.selected === id) await selectIncident(id);
+    await refresh();
   }
 }
 
@@ -623,28 +1102,28 @@ async function loadOverview() {
 }
 
 async function loadIncidents() {
+  const seq = ++state.incidentSeq;
   try {
     const result = await api('/api/v1/incidents?open-only=false');
+    if (seq !== state.incidentSeq) return;
     state.incidents = arrayOrEmpty(result);
-    const filter = $('state-filter');
-    const values = new Set(state.incidents.map((i) => i.state).filter(Boolean));
-    values.forEach((value) => {
-      if (![...filter.options].some((o) => o.value === value)) {
-        const option = document.createElement('option');
-        option.value = value;
-        option.textContent = value;
-        filter.append(option);
-      }
-    });
     renderIncidents();
-    if (state.selected && !state.incidents.some((i) => i.incident_id === state.selected)) {
+    const selected = state.incidents.find((i) => i.incident_id === state.selected);
+    if (state.selected && !selected) {
+      state.selectionSeq++;
       state.selected = null;
+      state.card = null;
       showDetailEmpty('Select an incident', 'Choose a signal from the queue to inspect its context and timeline.');
+    } else if (selected && state.card && (selected.state !== state.card.state || selected.updated_at !== state.card.updated_at)) {
+      await selectIncident(state.selected);
     } else if (!state.selected && state.incidents.length > 0) {
-      const firstOpen = state.incidents.find((i) => !terminalStates.has(i.state)) || state.incidents[0];
-      await selectIncident(firstOpen.incident_id);
+      const linked = new URLSearchParams(location.search).get('incident');
+      const first = state.incidents.find((i) => i.incident_id === linked) ||
+        state.incidents.find((i) => !terminalStates.has(i.state)) || state.incidents[0];
+      await selectIncident(first.incident_id);
     }
   } catch (error) {
+    if (seq !== state.incidentSeq) return;
     state.incidents = [];
     renderIncidents();
     $('incident-list').replaceChildren(node('div', 'empty-state', `Unable to load incidents: ${safeError(error)}`));
@@ -668,7 +1147,7 @@ async function loadOutbox() {
 }
 
 async function refresh() {
-  await Promise.all([loadOverview(), loadIncidents(), loadOutbox()]);
+  await Promise.all([loadOverview(), loadIncidents(), loadOutbox(), loadGuardrails()]);
 }
 
 async function runProbe() {
@@ -693,9 +1172,9 @@ async function runProbe() {
         node('span', `probe-health${healthy ? '' : ' unhealthy'}`, healthy ? '✓ healthy' : `! ${text(target.health, 'degraded')}`),
         node('strong', 'mono', target.target_ref),
         node('span', 'badge badge-neutral', text(target.plane, 'host').toUpperCase()),
-        node('span', 'mono', `${target.facts_count ?? 0} facts`),
-        node('span', 'probe-error', target.error || '')
+        node('span', 'mono', `${target.facts_count ?? 0} facts`)
       );
+      if (target.error) row.append(node('span', 'probe-error', target.error));
       results.append(row);
     });
     feedbackEl.className = 'inline-feedback success';
@@ -768,6 +1247,15 @@ function setup() {
   document.querySelectorAll('[data-action="refresh"]').forEach((button) => button.addEventListener('click', refresh));
   $('incident-search').addEventListener('input', renderIncidents);
   $('plane-filter').addEventListener('change', renderIncidents);
+  fsmStates.forEach((name) => $('state-filter').add(new Option(name, name)));
+  operatorInput($('guardrail-actor'));
+  $('fleet-switch').addEventListener('click', (event) => {
+    if (!state.guardrails?.kill_switch) return;
+    const frozen = isKillActive(state.guardrails.kill_switch.fleet);
+    if (frozen && !window.confirm('Clear the fleet freeze? Forward actions may resume where no scoped freeze applies.')) return;
+    mutateGuardrail('/api/v1/kill-switch', { scope: 'fleet', state: frozen ? 'clear' : 'fleet' },
+      event.currentTarget, frozen ? 'Fleet freeze cleared' : 'Fleet frozen');
+  });
   $('state-filter').addEventListener('change', renderIncidents);
   document.querySelectorAll('[data-scope]').forEach((button) =>
     button.addEventListener('click', () => {
@@ -821,7 +1309,10 @@ function setup() {
     }
   });
   state.refreshTimer = window.setInterval(refresh, 10000);
-  window.setInterval(updatePollAge, 1000);
+  window.setInterval(() => {
+    updatePollAge();
+    updateTicket();
+  }, 1000);
   refresh();
 }
 

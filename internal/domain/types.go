@@ -199,10 +199,14 @@ type IncidentCard struct {
 	Risk           RiskTier       `json:"risk"`
 	DispatchTarget DispatchTarget `json:"dispatch_target"`
 	AbstainReason  string         `json:"abstain_reason,omitempty"`
-	DryRunSummary  string         `json:"dry_run_summary,omitempty"`
-	PostCheckPlan  string         `json:"post_check_plan,omitempty"`
-	Actions        []string       `json:"actions"`
-	UpdatedAt      time.Time      `json:"updated_at"`
+	DryRunSummary  string                 `json:"dry_run_summary,omitempty"`
+	PostCheckPlan  string                 `json:"post_check_plan,omitempty"`
+	RunbookID      string                 `json:"runbook_id,omitempty"`
+	RunbookVersion string                 `json:"runbook_version,omitempty"`
+	Approval       *ApprovalTicketSummary `json:"approval,omitempty"`
+	ConsoleURL     string                 `json:"console_url,omitempty"`
+	Actions        []string               `json:"actions"`
+	UpdatedAt      time.Time              `json:"updated_at"`
 }
 
 // PolicyRequest carries all PARC + guardrail context required by Cedar PEP.
