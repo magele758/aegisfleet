@@ -1,0 +1,50 @@
+apiVersion: aegisfleet.io/v1
+kind: RunbookPolicy
+metadata:
+  name: stateless-docker-restart
+  version: "1.0.0"
+  plane: host
+spec:
+  autonomyCeiling: L3
+  risk: R1
+  dispatchTarget: RUNBOOK_AUTO
+  when:
+    all:
+      - { field: evidence.docker.state, op: in, value: [exited, dead], source_trust: authenticated_probe }
+      - { field: evidence.docker.restartsIn600s, op: lt, value: 3, source_trust: authenticated_probe }
+      - { field: evidence.docker.statelessLabel, op: eq, value: "aegisfleet.io/heal=stateless", source_trust: authenticated_probe }
+      - field: evidence.docker.name
+        op: not-in
+        value:
+          - sshd
+          - sshd.service
+          - tailscaled
+          - tailscaled.service
+          - docker
+          - docker.service
+          - kubelet
+          - kubelet.service
+          - containerd
+          - containerd.service
+          - aegisfleet-controller
+          - aegisfleet-controller.service
+          - aegisfleet
+          - aegisfleet.service
+        source_trust: authenticated_probe
+      - { field: target.role, op: not-in, value: [control-plane-hub], source_trust: authenticated_probe }
+  gates:
+    leaseDurationSeconds: 90
+    renewEverySeconds: 30
+    minSilenceSeconds: 600
+    verifyStableWindowSeconds: 180
+    approvalTimeoutSeconds: 1800
+  actions:
+    - kind: RestartAllowlistedContainer
+      allowNames: [aegis-sample]
+      requireLabel: "aegisfleet.io/heal=stateless"
+  postCheck:
+    all:
+      - { field: evidence.docker.state, op: eq, value: running, source_trust: authenticated_probe }
+    windowSeconds: 180
+  rollback:
+    kind: StopAllowlistedContainer

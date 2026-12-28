@@ -47,35 +47,46 @@ func (c *ControlPlane) HandleSignal(ctx context.Context, sig domain.SignalEnvelo
 	}
 	sig = c.normalizeSignal(sig)
 	unlock := c.lockTarget(sig.Plane, sig.TargetRef)
-	inc, err := c.handleSignal(ctx, sig, nil)
+	inc, pendingL3, err := c.handleSignalCore(ctx, sig, nil)
 	unlock()
+	if err == nil && pendingL3 != nil {
+		inc, err = c.runPendingL3(ctx, pendingL3)
+	}
 	return c.completeMutation(ctx, inc, err)
 }
 
 func (c *ControlPlane) handleSignal(ctx context.Context, sig domain.SignalEnvelope, observations *domain.ProbeResult) (domain.Incident, error) {
+	inc, pendingL3, err := c.handleSignalCore(ctx, sig, observations)
+	if err == nil && pendingL3 != nil {
+		c.spawnPendingL3(pendingL3)
+	}
+	return inc, err
+}
+
+func (c *ControlPlane) handleSignalCore(ctx context.Context, sig domain.SignalEnvelope, observations *domain.ProbeResult) (domain.Incident, *pendingL3Run, error) {
 	now := c.now().UTC()
 	// Paging follows Hub receipt time. Raw summaries never influence correlation.
 	correlationSignal := sig
 	correlationSignal.ObservedAt, correlationSignal.RawSummary = now, ""
 	d := c.correlator.Decide(correlationSignal)
 	if !d.ShouldCreateOrAttach {
-		return domain.Incident{}, nil
+		return domain.Incident{}, nil, nil
 	}
 	prior, err := c.latestByDedup(ctx, d.DedupKey)
 	if err != nil {
-		return domain.Incident{}, err
+		return domain.Incident{}, nil, err
 	}
 	if !sig.Firing && (prior.IncidentID == "" || prior.State.IsTerminal()) {
-		return prior, nil
+		return prior, nil, nil
 	}
 	if prior.State == domain.StateEscalated {
 		// ESCALATED is terminal and owns the still-unresolved alert. Further
 		// evidence can be retained without opening parallel tickets.
 		if _, _, err := c.storeSignalSnapshot(ctx, prior.IncidentID, sig); err != nil {
-			return prior, err
+			return prior, nil, err
 		}
 		_, err := c.readJournal(ctx, prior, true)
-		return prior, err
+		return prior, nil, err
 	}
 
 	data := eventData{
@@ -85,69 +96,75 @@ func (c *ControlPlane) handleSignal(ctx context.Context, sig domain.SignalEnvelo
 	if targetPattern.MatchString(sig.SignalID) {
 		data.SignalID = sig.SignalID
 	}
-	if prior.State == domain.StateProposed {
+	if prior.State == domain.StateProposed || prior.State == domain.StateAwaitingApproval {
 		j, err := c.readJournal(ctx, prior, true)
 		if err != nil {
-			return prior, err
+			return prior, nil, err
 		}
 		c.preparePage(&data, prior, d.ShouldPage, d.SuppressedReason, j.firstPage)
 	}
 	payload, err := json.Marshal(data)
 	if err != nil {
-		return prior, err
+		return prior, nil, err
 	}
 	inc, _, err := c.store.CreateOrGetActiveByDedup(ctx, domain.Incident{
 		DedupKey: d.DedupKey, Plane: sig.Plane, PrimaryTargetRef: sig.TargetRef,
-		AutonomyCeiling: phaseZeroCeiling(c.cfg.AutonomyCeiling), UserVisible: data.UserVisible,
+		AutonomyCeiling: c.targetMaxAutonomy(sig.Plane, sig.TargetRef), UserVisible: data.UserVisible,
 	}, domain.IncidentEvent{
 		Actor: "ingest", EventType: "opened", Timestamp: now, PayloadJSON: string(payload),
 	})
 	if err != nil {
-		return inc, err
+		return inc, nil, err
 	}
 	signalRef, _, err := c.storeSignalSnapshot(ctx, inc.IncidentID, sig)
 	if err != nil {
-		return inc, err
+		return inc, nil, err
 	}
-	if inc.State == domain.StateProposed {
+	if inc.State == domain.StateProposed || inc.State == domain.StateAwaitingApproval {
 		_, err := c.readJournal(ctx, inc, true)
-		return inc, err
+		return inc, nil, err
 	}
-	if !sig.Firing || inc.State == domain.StateVerifying {
-		return inc, nil
+	if !sig.Firing || inc.State == domain.StateVerifying || inc.State == domain.StateExecuting {
+		return inc, nil, nil
 	}
 
 	inc, err = c.startInvestigation(ctx, inc)
 	if err != nil {
-		return inc, err
+		return inc, nil, err
 	}
 	if inc.State != domain.StateInvestigating {
-		return inc, nil
+		return inc, nil, nil
 	}
 	j, err := c.readJournal(ctx, inc, false)
 	if err != nil {
-		return inc, err
+		return inc, nil, err
 	}
 	collector := &recordingAdapter{TargetAdapter: c.adapter(inc.Plane), store: c.store, incidentID: inc.IncidentID}
 	bundle, err := c.collectEvidence(ctx, inc, j, collector, signalRef, observations)
 	if err != nil {
-		return inc, err
+		return inc, nil, err
 	}
 	investigation, cancel := context.WithTimeout(ctx, c.defaults.MaxInvestigationDuration)
 	defer cancel()
 	extraProbes := initialK8sProbes(inc, j.namespace, bundle.Facts)
 	proposal, diagnoseErr := c.diagnoser.Diagnose(investigation, inc, bundle, collector, extraProbes)
 	if collector.err != nil {
-		return inc, collector.err
+		return inc, nil, collector.err
 	}
 	if diagnoseErr != nil && proposal.ProposalID == "" {
-		return inc, diagnoseErr
+		return inc, nil, diagnoseErr
 	}
 	trust := domain.TrustUntrustedText
 	for _, fact := range bundle.Facts {
 		if fact.SourceTrust == domain.TrustAuthenticatedProbe && !fact.Unavailable && fact.Value != nil {
 			trust = domain.TrustAuthenticatedProbe
 			break
+		}
+	}
+
+	if c.cfg.Remediation.Enabled && inc.Plane == domain.PlaneHost {
+		if handledInc, pendingL3, handled, err := c.tryHostRemediation(ctx, inc, j, bundle, proposal, trust, d, signalRef); handled {
+			return handledInc, pendingL3, err
 		}
 	}
 
@@ -179,6 +196,7 @@ func (c *ControlPlane) handleSignal(ctx context.Context, sig domain.SignalEnvelo
 	}
 	decision.AllowExecute = false
 	decision.DispatchTarget, decision.NextState = domain.DispatchHumanTicket, next
+	proposal.RecommendedLevel = phaseZeroCeiling(inc.AutonomyCeiling)
 	proposal.DispatchTarget = domain.DispatchHumanTicket
 	policyData := policyEventData{
 		eventData: eventData{Proposal: &proposal, Decision: &decision, UserVisible: inc.UserVisible},
@@ -189,10 +207,10 @@ func (c *ControlPlane) handleSignal(ctx context.Context, sig domain.SignalEnvelo
 	inc, err = c.store.Transition(ctx, inc.IncidentID, next, "policy", "policy_evaluated",
 		decision.DispatchTarget, decision.ReasonCodes, signalRef, policyData)
 	if err != nil {
-		return inc, err
+		return inc, nil, err
 	}
 	_, err = c.readJournal(ctx, inc, true)
-	return inc, err
+	return inc, nil, err
 }
 
 func phaseZeroCeiling(level domain.AutonomyLevel) domain.AutonomyLevel {

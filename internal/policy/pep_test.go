@@ -878,6 +878,420 @@ func TestEvaluateConcurrentWithBreakerUpdates(t *testing.T) {
 	wg.Wait()
 }
 
+func TestCanonicalHostIdentityAndKillSwitchMatching(t *testing.T) {
+	now := time.Date(2026, 4, 1, 10, 0, 0, 0, time.UTC)
+
+	hosts := []domain.HostTargetCfg{
+		{Name: "linux-sample", SSHHost: "linux-sample.example.test", Role: "edge-unique", OS: "linux"},
+		{Name: "gpu-a", SSHHost: "gpu-a.example.invalid", Role: "gpu-shared", OS: "linux"},
+		{Name: "gpu-b", SSHHost: "gpu-b.example.invalid", Role: "gpu-shared", OS: "linux"},
+		{Name: "Upper-Node", SSHHost: "upper-node.example.org", Role: "Ops@Prod", OS: "linux"},
+	}
+
+	t.Run("host_level_freeze_variants_block_all_canonical_refs", func(t *testing.T) {
+		freezeKeys := []string{
+			"linux-sample",
+			"  Linux-Sample  ",
+			"host:linux-sample",
+			"HOST:Linux-Sample",
+			"host:host/linux-sample",
+			"HOST:HOST/LINUX-SAMPLE",
+			"host:host/edge-unique/linux-sample",
+			"host:host/role/linux-sample",
+		}
+		blockedRefs := []string{
+			"linux-sample",
+			"LINUX-SAMPLE",
+			"host:linux-sample",
+			"HOST:Linux-Sample",
+			"host:host/linux-sample",
+			"host:host/edge-unique/linux-sample",
+			"host:host/role/linux-sample",
+			"host:systemd/role@linux-sample/a.service",
+			"host:systemd/ops%40prod@linux-sample/a.service",
+			"host:systemd/edge-unique/a.service",
+			"host:disk/edge-unique",
+			"host:disk/role@linux-sample",
+			"HOST:SYSTEMD/Linux-Sample/a.service",
+			"host:disk/linux-sample/%2Fvar%2Flog",
+		}
+		allowedRefs := []string{
+			"gpu-a",
+			"host:gpu-a",
+			"host:host/gpu-shared/gpu-a",
+			"host:systemd/gpu-shared@gpu-a/a.service",
+			"host:systemd/gpu-shared/a.service",
+			"host:systemd/other/linux-sample",
+			"host:systemd/a%2Fb/a.service",
+			"host:host/edge-unique/a%2Fb",
+			"host:host//linux-sample",
+			"k8s:linux-sample/pod-a",
+		}
+
+		for _, key := range freezeKeys {
+			t.Run(key, func(t *testing.T) {
+				eng := newTestEngine(t, now)
+				eng.SetRandFn(func() float64 { return 0.999999 })
+				eng.SetHosts(hosts)
+				eng.SetKillSwitch("target", key, domain.KillSwitchTarget)
+
+				for _, ref := range blockedRefs {
+					if got := eng.EffectiveKillSwitch(domain.PlaneHost, ref); got != domain.KillSwitchTarget {
+						t.Fatalf("key=%q EffectiveKillSwitch(%q) = %q, want target", key, ref, got)
+					}
+					req := l3Forward()
+					req.TargetRef = ref
+					if d := eng.Evaluate(req); d.AllowExecute || !hasReason(d, domain.ReasonKillSwitchActive) {
+						t.Fatalf("key=%q Evaluate(%q) = %+v, want kill-switch deny", key, ref, d)
+					}
+					if d := eng.EvaluateRecheck(req); d.AllowExecute || !hasReason(d, domain.ReasonKillSwitchActive) {
+						t.Fatalf("key=%q EvaluateRecheck(%q) = %+v, want kill-switch deny", key, ref, d)
+					}
+				}
+				for _, ref := range allowedRefs {
+					if got := eng.EffectiveKillSwitch(domain.PlaneHost, ref); got != domain.KillSwitchClear {
+						t.Fatalf("key=%q EffectiveKillSwitch(%q) = %q, want clear", key, ref, got)
+					}
+					req := l3Forward()
+					req.TargetRef = ref
+					if d := eng.EvaluateRecheck(req); hasReason(d, domain.ReasonKillSwitchActive) {
+						t.Fatalf("key=%q EvaluateRecheck(%q) unexpectedly blocked: %+v", key, ref, d)
+					}
+				}
+			})
+		}
+	})
+
+	t.Run("shared_role_does_not_map_to_single_host_and_percent40_preserved", func(t *testing.T) {
+		eng := newTestEngine(t, now)
+		eng.SetRandFn(func() float64 { return 0.999999 })
+		eng.SetHosts(hosts)
+
+		// Freezing gpu-a (one member of gpu-shared) must block gpu-a refs
+		// including gpu-shared@gpu-a, but MUST NOT block gpu-b or ambiguous gpu-shared.
+		eng.SetKillSwitch("target", "host:host/gpu-shared/gpu-a", domain.KillSwitchTarget)
+		for _, ref := range []string{
+			"gpu-a",
+			"host:gpu-a",
+			"host:host/gpu-shared/gpu-a",
+			"host:systemd/gpu-shared@gpu-a/a.service",
+			"host:systemd/gpu-a/a.service",
+		} {
+			if got := eng.EffectiveKillSwitch(domain.PlaneHost, ref); got != domain.KillSwitchTarget {
+				t.Fatalf("gpu-a freeze should block %q, got %q", ref, got)
+			}
+		}
+		for _, ref := range []string{
+			"gpu-b",
+			"host:gpu-b",
+			"host:host/gpu-shared/gpu-b",
+			"host:systemd/gpu-shared@gpu-b/a.service",
+			"host:systemd/gpu-shared/a.service",
+		} {
+			if got := eng.EffectiveKillSwitch(domain.PlaneHost, ref); got != domain.KillSwitchClear {
+				t.Fatalf("gpu-a freeze must not block %q, got %q", ref, got)
+			}
+		}
+
+		// %40 in role with raw @ separator and exact-case unique role Ops@Prod -> upper-node.
+		eng.SetKillSwitch("target", "upper-node", domain.KillSwitchTarget)
+		for _, ref := range []string{
+			"host:systemd/Ops%40Prod@Upper-Node/a.service",
+			"host:systemd/Ops%40Prod/a.service",
+			"host:disk/Ops%40Prod",
+		} {
+			if got := eng.EffectiveKillSwitch(domain.PlaneHost, ref); got != domain.KillSwitchTarget {
+				t.Fatalf("upper-node freeze should block %q, got %q", ref, got)
+			}
+		}
+		if got := eng.EffectiveKillSwitch(domain.PlaneHost, "host:disk/ops%40prod"); got != domain.KillSwitchClear {
+			t.Fatalf("upper-node freeze with role Ops@Prod must not block differently-cased role ops@prod, got %q", got)
+		}
+	})
+
+	t.Run("resource_level_freeze_matches_normalized_same_resource_and_never_widens", func(t *testing.T) {
+		eng := newTestEngine(t, now)
+		eng.SetRandFn(func() float64 { return 0.999999 })
+		eng.SetHosts(hosts)
+
+		// Resource-level freeze with unique role matches same kind+name on host name.
+		eng.SetKillSwitch("target", "host:systemd/edge-unique/a.service", domain.KillSwitchTarget)
+		for _, ref := range []string{
+			"host:systemd/edge-unique/a.service",
+			"host:systemd/linux-sample/a.service",
+			"HOST:SYSTEMD/Linux-Sample/a.service",
+			"host:systemd/edge-unique@linux-sample/a.service",
+		} {
+			if got := eng.EffectiveKillSwitch(domain.PlaneHost, ref); got != domain.KillSwitchTarget {
+				t.Fatalf("resource freeze should block %q, got %q", ref, got)
+			}
+		}
+		// Never widens to sibling resources, different kind, or bare host.
+		for _, ref := range []string{
+			"host:systemd/linux-sample/b.service",
+			"host:systemd/edge-unique/b.service",
+			"host:docker/linux-sample/a.service",
+			"host:disk/linux-sample",
+			"host:linux-sample",
+			"linux-sample",
+			"host:host/linux-sample",
+		} {
+			if got := eng.EffectiveKillSwitch(domain.PlaneHost, ref); got != domain.KillSwitchClear {
+				t.Fatalf("resource freeze must not widen to %q, got %q", ref, got)
+			}
+		}
+
+		// Shared role resource freeze must NOT widen to gpu-a by hostname.
+		eng.SetKillSwitch("target", "host:systemd/gpu-shared/a.service", domain.KillSwitchTarget)
+		if got := eng.EffectiveKillSwitch(domain.PlaneHost, "host:systemd/gpu-a/a.service"); got != domain.KillSwitchClear {
+			t.Fatalf("shared-role resource freeze widened to gpu-a: %q", got)
+		}
+		if got := eng.EffectiveKillSwitch(domain.PlaneHost, "host:systemd/GPU-SHARED/a.service"); got != domain.KillSwitchTarget {
+			t.Fatalf("same shared-role resource in another case should match, got %q", got)
+		}
+
+		// 2-segment kind != host is resource-level (must not widen to sibling kinds or bare host).
+		eng.SetKillSwitch("target", "host:disk/gpu-a", domain.KillSwitchTarget)
+		if got := eng.EffectiveKillSwitch(domain.PlaneHost, "host:disk/GPU-A"); got != domain.KillSwitchTarget {
+			t.Fatalf("host:disk/gpu-a should match host:disk/GPU-A, got %q", got)
+		}
+		for _, ref := range []string{"host:systemd/gpu-a/a.service", "host:gpu-a", "gpu-a"} {
+			if got := eng.EffectiveKillSwitch(domain.PlaneHost, ref); got != domain.KillSwitchClear {
+				t.Fatalf("host:disk/gpu-a must not widen to %q, got %q", ref, got)
+			}
+		}
+	})
+
+	t.Run("plane_kills_trimmed_case_insensitive_and_bare_k8s_isolated", func(t *testing.T) {
+		eng := newTestEngine(t, now)
+		eng.SetRandFn(func() float64 { return 0.999999 })
+
+		eng.RestoreState(domain.GuardrailSnapshot{
+			PlaneKills: map[string]domain.KillSwitchState{
+				" HOST ": domain.KillSwitchPlane,
+			},
+		})
+		if got := eng.EffectiveKillSwitch(domain.PlaneHost, "host:linux-sample"); got != domain.KillSwitchPlane {
+			t.Fatalf("case-insensitive trimmed plane kill = %q, want plane", got)
+		}
+		if d := eng.Evaluate(l3Forward()); d.AllowExecute || !hasReason(d, domain.ReasonKillSwitchActive) {
+			t.Fatalf("Evaluate with padded uppercase plane kill = %+v", d)
+		}
+		if got := eng.EffectiveKillSwitch(domain.PlaneK8s, "k8s:default/pod-a"); got != domain.KillSwitchClear {
+			t.Fatalf("host plane kill leaked to k8s: %q", got)
+		}
+
+		// Bare target ref on k8s plane must not match a host:-prefixed freeze.
+		eng.RestoreState(domain.GuardrailSnapshot{})
+		eng.SetKillSwitch("target", "host:linux-sample", domain.KillSwitchTarget)
+		if got := eng.EffectiveKillSwitch(domain.PlaneK8s, "linux-sample"); got != domain.KillSwitchClear {
+			t.Fatalf("host:linux-sample freeze leaked to bare k8s target: %q", got)
+		}
+	})
+}
+
+func TestEvaluateRecheckAndReleaseHalfOpenProbe(t *testing.T) {
+	start := time.Date(2026, 4, 2, 10, 0, 0, 0, time.UTC)
+	clock := start
+	eng, err := NewEngine(baselinePath(t), domain.DefaultRuntimeDefaults(), func() time.Time { return clock })
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+	eng.SetHosts([]domain.HostTargetCfg{{Name: "linux-sample", SSHHost: "linux-sample.example.test", Role: "edge-unique", OS: "linux"}})
+
+	t.Run("forward_recheck_is_side_effect_free_and_enforces_hard_gates", func(t *testing.T) {
+		eng.SetRandFn(func() float64 { return 0 })
+		req := l3Forward()
+		req.TargetRef = "host:systemd/edge-unique@linux-sample/a.service"
+
+		// Recheck records zero throttle attempts and never bumps stateGen.
+		genBefore := eng.stateGen
+		for i := 0; i < 10; i++ {
+			if d := eng.EvaluateRecheck(req); !d.AllowExecute || d.DispatchTarget != domain.DispatchRunbookAuto {
+				t.Fatalf("EvaluateRecheck[%d] = %+v, want allow", i, d)
+			}
+		}
+		if snap := eng.SnapshotState(); snap.Throttle != nil {
+			t.Fatalf("EvaluateRecheck recorded throttle attempts: %+v", snap.Throttle)
+		}
+		if eng.stateGen != genBefore {
+			t.Fatalf("EvaluateRecheck bumped stateGen %d -> %d", genBefore, eng.stateGen)
+		}
+
+		// Overload throttle so Evaluate rejects with ReasonThrottleRejected,
+		// while EvaluateRecheck still allows (non-probabilistic).
+		for i := 0; i < 8; i++ {
+			eng.throttle.RecordAttempt(clock)
+		}
+		if d := eng.Evaluate(req); d.AllowExecute || !hasReason(d, domain.ReasonThrottleRejected) {
+			t.Fatalf("overloaded Evaluate = %+v, want throttle reject", d)
+		}
+		attemptsBefore := len(eng.SnapshotState().Throttle.Attempts)
+		if d := eng.EvaluateRecheck(req); !d.AllowExecute {
+			t.Fatalf("EvaluateRecheck must ignore probabilistic throttle: %+v", d)
+		}
+		if got := len(eng.SnapshotState().Throttle.Attempts); got != attemptsBefore {
+			t.Fatalf("EvaluateRecheck mutated attempt count %d -> %d", attemptsBefore, got)
+		}
+
+		// Hard gate: host-scoped kill switch denies EvaluateRecheck.
+		eng.SetKillSwitch("target", "linux-sample", domain.KillSwitchTarget)
+		if d := eng.EvaluateRecheck(req); d.AllowExecute || !hasReason(d, domain.ReasonKillSwitchActive) {
+			t.Fatalf("EvaluateRecheck with host kill switch = %+v", d)
+		}
+		eng.SetKillSwitch("target", "linux-sample", domain.KillSwitchClear)
+
+		// Hard gate: cooldown denies EvaluateRecheck.
+		eng.MarkTargetMutated(req.TargetRef)
+		if d := eng.EvaluateRecheck(req); d.AllowExecute || !hasReason(d, domain.ReasonCooldown) {
+			t.Fatalf("EvaluateRecheck under cooldown = %+v", d)
+		}
+		clock = clock.Add(eng.defaults.PerTargetCooldown + 2*time.Second)
+
+		// Hard gate: runbook L3 lock downgrades EvaluateRecheck.
+		eng.BindTargetRunbook(req.TargetRef, "rb-recheck")
+		eng.RecordRunbookOutcome("rb-recheck", false, true)
+		eng.RecordRunbookOutcome("rb-recheck", false, true)
+		if d := eng.EvaluateRecheck(req); d.AllowExecute || !hasReason(d, domain.ReasonApprovalRequired) {
+			t.Fatalf("EvaluateRecheck under runbook L3 lock = %+v", d)
+		}
+		eng.UnlockRunbookL3("rb-recheck")
+
+		// Hard gate: Cedar denies non-whitelisted request.
+		unlisted := req
+		unlisted.Whitelisted = false
+		if d := eng.EvaluateRecheck(unlisted); d.AllowExecute || !hasReason(d, domain.ReasonNotWhitelisted) {
+			t.Fatalf("EvaluateRecheck non-whitelisted = %+v", d)
+		}
+
+		// Hard gate: persist error fails closed without setting persistDirty.
+		eng.mu.Lock()
+		eng.lastPersistErr = os.ErrPermission
+		eng.persistDirty = false
+		eng.mu.Unlock()
+		if d := eng.EvaluateRecheck(req); d.AllowExecute || !hasReason(d, domain.ReasonInconclusive) || d.NextState != domain.StateEscalated {
+			t.Fatalf("EvaluateRecheck with persist error = %+v", d)
+		}
+		eng.mu.Lock()
+		dirty := eng.persistDirty
+		eng.lastPersistErr = nil
+		eng.mu.Unlock()
+		if dirty {
+			t.Fatal("EvaluateRecheck set persistDirty on persist error")
+		}
+	})
+
+	t.Run("half_open_probe_recheck_and_release", func(t *testing.T) {
+		probeTarget := "host:systemd/edge-unique@linux-sample/probe.service"
+		probe := l3Forward()
+		probe.TargetRef = probeTarget
+		probe.CedarAction = domain.CedarExecuteHalfOpenProbe
+
+		// Trip breaker open, then advance past open duration.
+		eng.RecordHostOutcome(probeTarget, false)
+		eng.RecordHostOutcome(probeTarget, false)
+		clock = clock.Add(eng.defaults.HostBreakerOpenDuration)
+
+		// Recheck before probe slot is acquired must deny with ReasonLockConflict
+		// even if caller fabricates BreakerHalfOpen + HalfOpenProbeSlot.
+		forged := probe
+		forged.Breaker = domain.BreakerHalfOpen
+		forged.HalfOpenProbeSlot = true
+		if d := eng.EvaluateRecheck(forged); d.AllowExecute || !hasReason(d, domain.ReasonLockConflict) || d.NextState != domain.StateEscalated {
+			t.Fatalf("EvaluateRecheck without held probe slot = %+v, want lock conflict", d)
+		}
+
+		// Acquire probe slot via Evaluate.
+		if d := eng.Evaluate(probe); !d.AllowExecute || d.DispatchTarget != domain.DispatchRunbookAuto {
+			t.Fatalf("Evaluate(probe) = %+v, want allow", d)
+		}
+		// Second Evaluate is rejected (slot held).
+		if d := eng.Evaluate(probe); d.AllowExecute || !hasReason(d, domain.ReasonLockConflict) {
+			t.Fatalf("second Evaluate(probe) = %+v, want lock conflict", d)
+		}
+		// EvaluateRecheck succeeds while slot + lease are held.
+		genHeld := eng.stateGen
+		if d := eng.EvaluateRecheck(probe); !d.AllowExecute || d.DispatchTarget != domain.DispatchRunbookAuto {
+			t.Fatalf("EvaluateRecheck(probe) with held slot = %+v, want allow", d)
+		}
+		if eng.stateGen != genHeld {
+			t.Fatalf("EvaluateRecheck(probe) bumped stateGen %d -> %d", genHeld, eng.stateGen)
+		}
+		// Missing lease denies recheck.
+		noLease := probe
+		noLease.HoldsLease = false
+		if d := eng.EvaluateRecheck(noLease); d.AllowExecute || !hasReason(d, domain.ReasonLockConflict) {
+			t.Fatalf("EvaluateRecheck(probe) without lease = %+v", d)
+		}
+		// Host-scoped kill switch denies recheck on held probe.
+		eng.SetKillSwitch("target", "linux-sample", domain.KillSwitchTarget)
+		if d := eng.EvaluateRecheck(probe); d.AllowExecute || !hasReason(d, domain.ReasonKillSwitchActive) {
+			t.Fatalf("EvaluateRecheck(probe) under host kill switch = %+v", d)
+		}
+		eng.SetKillSwitch("target", "linux-sample", domain.KillSwitchClear)
+		// Cedar gate still enforced on held probe.
+		unlisted := probe
+		unlisted.Whitelisted = false
+		if d := eng.EvaluateRecheck(unlisted); d.AllowExecute || !hasReason(d, domain.ReasonNotWhitelisted) {
+			t.Fatalf("EvaluateRecheck(probe) non-whitelisted = %+v", d)
+		}
+		// Persist error fails closed on held probe.
+		eng.mu.Lock()
+		eng.lastPersistErr = os.ErrPermission
+		eng.mu.Unlock()
+		if d := eng.EvaluateRecheck(probe); d.AllowExecute || !hasReason(d, domain.ReasonInconclusive) {
+			t.Fatalf("EvaluateRecheck(probe) under persist error = %+v", d)
+		}
+		eng.mu.Lock()
+		eng.lastPersistErr = nil
+		eng.mu.Unlock()
+
+		// ReleaseHalfOpenProbe frees the slot without tripping the breaker or recording failures.
+		eng.mu.Lock()
+		failuresBefore := len(eng.hosts[probeTarget].failures)
+		genBeforeRelease := eng.stateGen
+		eng.mu.Unlock()
+
+		eng.ReleaseHalfOpenProbe(probeTarget)
+
+		eng.mu.Lock()
+		b := eng.hosts[probeTarget]
+		heldAfter := b.probeHeld
+		stateAfter := b.state
+		failuresAfter := len(b.failures)
+		genAfterRelease := eng.stateGen
+		eng.mu.Unlock()
+
+		if heldAfter {
+			t.Fatal("ReleaseHalfOpenProbe left probeHeld=true")
+		}
+		if stateAfter != domain.BreakerHalfOpen {
+			t.Fatalf("ReleaseHalfOpenProbe changed breaker state to %q, want half_open", stateAfter)
+		}
+		if failuresAfter != failuresBefore {
+			t.Fatalf("ReleaseHalfOpenProbe changed failure count %d -> %d", failuresBefore, failuresAfter)
+		}
+		if genAfterRelease != genBeforeRelease+1 {
+			t.Fatalf("ReleaseHalfOpenProbe stateGen %d -> %d, want +1", genBeforeRelease, genAfterRelease)
+		}
+
+		// Calling ReleaseHalfOpenProbe again when not held is a no-op.
+		eng.ReleaseHalfOpenProbe(probeTarget)
+		eng.ReleaseHalfOpenProbe("host:unknown-sample")
+		if eng.stateGen != genAfterRelease {
+			t.Fatalf("no-op ReleaseHalfOpenProbe bumped stateGen %d -> %d", genAfterRelease, eng.stateGen)
+		}
+
+		// Recheck now denies (slot released), while a fresh Evaluate can re-acquire it.
+		if d := eng.EvaluateRecheck(probe); d.AllowExecute || !hasReason(d, domain.ReasonLockConflict) {
+			t.Fatalf("EvaluateRecheck after release = %+v, want lock conflict", d)
+		}
+		if d := eng.Evaluate(probe); !d.AllowExecute {
+			t.Fatalf("Evaluate(probe) after release = %+v, want allow", d)
+		}
+	})
+}
+
 func baselinePath(t *testing.T) string {
 	t.Helper()
 	candidates := []string{

@@ -11,7 +11,7 @@ import (
 )
 
 const (
-	schemaVersion = 1
+	schemaVersion = 2
 	// Fixed-width UTC RFC3339Nano format so TEXT timestamps sort monotonically in SQLite.
 	utcTimeFormat = "2006-01-02T15:04:05.000000000Z"
 )
@@ -163,16 +163,37 @@ END;`,
 
 	`CREATE TABLE IF NOT EXISTS runbook_registry (
   runbook_id TEXT PRIMARY KEY,
+  runbook_version TEXT NOT NULL DEFAULT '',
+  digest TEXT NOT NULL DEFAULT '',
   doc_json TEXT NOT NULL,
-  enabled INTEGER NOT NULL
+  enabled INTEGER NOT NULL,
+  updated_at TEXT NOT NULL DEFAULT ''
 );`,
 
 	`CREATE TABLE IF NOT EXISTS approval_tickets (
   ticket_id TEXT PRIMARY KEY,
   incident_id TEXT NOT NULL,
+  proposal_id TEXT NOT NULL DEFAULT '',
+  runbook_id TEXT NOT NULL DEFAULT '',
+  runbook_version TEXT NOT NULL DEFAULT '',
+  runbook_digest TEXT NOT NULL DEFAULT '',
+  dry_run_digest TEXT NOT NULL DEFAULT '',
+  action_kind TEXT NOT NULL DEFAULT '',
+  target_ref TEXT NOT NULL DEFAULT '',
+  params_json TEXT NOT NULL DEFAULT '{}',
+  created_at TEXT NOT NULL DEFAULT '',
   expires_at TEXT NOT NULL,
+  reminded_at TEXT,
   decision TEXT,
+  decided_by TEXT,
+  decision_reason TEXT,
   decided_at TEXT
+);`,
+
+	`CREATE TABLE IF NOT EXISTS guardrail_state (
+  id INTEGER PRIMARY KEY CHECK (id = 1),
+  snapshot_json TEXT NOT NULL,
+  updated_at TEXT NOT NULL
 );`,
 
 	`CREATE TABLE IF NOT EXISTS dispatch_outbox (
@@ -193,6 +214,10 @@ END;`,
 	`CREATE INDEX IF NOT EXISTS idx_dispatch_outbox_state ON dispatch_outbox(delivery_state, attempts);`,
 	`CREATE INDEX IF NOT EXISTS idx_evidence_snapshots_incident ON evidence_snapshots(incident_id);`,
 	`CREATE INDEX IF NOT EXISTS idx_resource_edges_dst ON resource_edges(dst);`,
+	`CREATE INDEX IF NOT EXISTS idx_approval_tickets_incident ON approval_tickets(incident_id);`,
+	`CREATE INDEX IF NOT EXISTS idx_approval_tickets_expiry ON approval_tickets(decision, expires_at);`,
+	`CREATE INDEX IF NOT EXISTS idx_step_ledger_state ON step_ledger(ledger_state);`,
+	`CREATE INDEX IF NOT EXISTS idx_step_ledger_incident ON step_ledger(incident_id);`,
 }
 
 func formatTime(t time.Time) string {

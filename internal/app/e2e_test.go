@@ -1177,6 +1177,8 @@ func (r *linuxRunner) Run(_ context.Context, name string, args ...string) ([]byt
 				return []byte("ActiveState=active\n"), nil
 			}
 			return []byte("ActiveState=failed\nSYSTEMD_RAW_OUTPUT\n"), nil
+		case "LC_ALL=C journalctl --system --no-pager --quiet --since=-600s --output=json --output-fields=MESSAGE_ID _PID=1 UNIT=worker.service MESSAGE_ID=7d4958e842da4a758f6c1cdc7b36dcc5":
+			return []byte(""), nil
 		case "LC_ALL=C systemctl list-units --state=failed --no-legend --no-pager --plain":
 			if r.recovered.Load() {
 				return nil, nil

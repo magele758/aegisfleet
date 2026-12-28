@@ -1,0 +1,50 @@
+apiVersion: aegisfleet.io/v1
+kind: RunbookPolicy
+metadata:
+  name: stateless-systemd-restart
+  version: "1.0.0"
+  plane: host
+spec:
+  autonomyCeiling: L3
+  risk: R1
+  dispatchTarget: RUNBOOK_AUTO
+  when:
+    all:
+      - { field: evidence.unit.kind, op: eq, value: systemd, source_trust: authenticated_probe }
+      - { field: evidence.unit.activeState, op: in, value: [failed, inactive], source_trust: authenticated_probe }
+      - { field: evidence.unit.restartsIn600s, op: lt, value: 3, source_trust: authenticated_probe }
+      - field: evidence.unit.name
+        op: not-in
+        value: &coreDenied
+          - sshd
+          - sshd.service
+          - tailscaled
+          - tailscaled.service
+          - docker
+          - docker.service
+          - kubelet
+          - kubelet.service
+          - containerd
+          - containerd.service
+          - aegisfleet-controller
+          - aegisfleet-controller.service
+          - aegisfleet
+          - aegisfleet.service
+        source_trust: authenticated_probe
+      - { field: target.role, op: not-in, value: [control-plane-hub], source_trust: authenticated_probe }
+  gates:
+    leaseDurationSeconds: 90
+    renewEverySeconds: 30
+    minSilenceSeconds: 600
+    verifyStableWindowSeconds: 180
+    approvalTimeoutSeconds: 1800
+  actions:
+    - kind: RestartAllowlistedUnit
+      allowNames: [aegis-sample.service]
+      denyNames: *coreDenied
+  postCheck:
+    all:
+      - { field: evidence.unit.activeState, op: eq, value: active, source_trust: authenticated_probe }
+    windowSeconds: 180
+  rollback:
+    kind: StopAllowlistedUnit

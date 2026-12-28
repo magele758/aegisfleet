@@ -81,43 +81,195 @@ flowchart TB
 | YouTube 会议演讲、Hacker News 与一线 SRE 实战洞察 | [docs/research/05-twitter-youtube-practitioner-insights.md](docs/research/05-twitter-youtube-practitioner-insights.md) |
 | 安全自愈护栏、防提示注入与人机派单模式 | [docs/research/06-safety-remediation-and-dispatch-patterns.md](docs/research/06-safety-remediation-and-dispatch-patterns.md) |
 
-## Phase 0 实现与快速上手（只读守护 + 诊断派单 + Hub 部署包）
+## 使用说明
 
-当前仓库已完成 **Phase 0a + Phase 0b** 纯 Go 静态二进制实现（`CGO_ENABLED=0`，无 CGO 依赖，内置纯 Go `modernc.org/sqlite` WAL 与官方 `cedar-policy/cedar-go` 策略引擎）。
+> **当前版本范围（Phase 0 + Phase 1 主机侧受控自动修复 + 内置 Web 控制台）**：纯 Go 静态二进制（`CGO_ENABLED=0`，无 CGO 依赖，内置 `modernc.org/sqlite` WAL 与官方 `cedar-policy/cedar-go` 策略引擎，无 Python/外部 CDN）。出厂默认 `remediation.enabled: false`，有效自治上限安全钳制在 **`L1`（只读巡检、证据优先诊断与人工派单）**。显式开启 `remediation.enabled: true` 并按 `(target_ref, runbook_id@version)` 逐项配置白名单后，主机侧可执行固定模板、目标侧 Fencing 锁保护的 **`L2`（方案级一键审批）** 与可回滚 `R1` 的 **`L3`（`RUNBOOK_AUTO`）** 受控修复（含 TNR 租约续租、双预言机三元验真、自动回滚、护栏 SQLite 持久化与全局 Kill-Switch）；**Kubernetes 集群平面仍严格保持只读（仅 `get` / `describe` / `logs`，零写操作）**，Coding Agent PR（`L4`）属于 Phase 2（详见 [研发路线图](docs/design/EVAL_AND_ROADMAP.md#分阶段研发路线图)）。
 
-### 构建、自检与交叉编译
+### 1. 环境要求与构建
+
+- **构建环境**：Go `1.26.0+`；文档校验脚本需要 Python 3。
+- **运行环境（真实监控模式）**：
+  - 纳管 Tailscale/SSH 主机需要本机具备 `ssh` 客户端，目标节点已配置免密登录且主机指纹已提前写入 `known_hosts`（适配器强制 `BatchMode=yes` 与 `StrictHostKeyChecking=yes`）；若启用 Tailscale 在线/路径探测，Hub 本机需安装 `tailscale` CLI。
+  - 纳管 Kubernetes 集群需要 Hub 本机具备 `kubectl` 与只读 `kubeconfig`（适配器仅调用 `get`、`describe`、`logs`）。
+  - 仅体验本地 Demo 模式时，**无需** SSH、Tailscale、K8s 或外部数据库。
 
 ```bash
-make check               # 运行 go vet + docs 语义校验 + go test -race ./...
+make check               # 运行 go vet + 文档语义/隐私校验 + go test -race ./...
 make build               # 编译本机二进制 bin/aegisfleet
 make build-linux-amd64   # 交叉编译 Linux x86_64 静态二进制 bin/aegisfleet-linux-amd64（用于主 Hub）
 ```
 
-### 内置 Web 控制台
+### 2. 一分钟本地体验（零配置 Demo 模式）
 
 ```bash
-go run ./cmd/aegisfleet demo
+./bin/aegisfleet demo
+# 或直接源码运行：go run ./cmd/aegisfleet demo --listen 127.0.0.1:8787
 ```
 
-打开终端打印的地址，默认是 `http://127.0.0.1:8787/`。Demo 使用临时数据展示 3 条合成故障、事件时间线、IncidentCard 和 Outbox 交付记录，无需配置、外部服务或前端构建工具。Demo 仅监听回环地址，可用 `--listen 127.0.0.1:8788` 更换端口。按 Ctrl+C 退出并清理临时数据。
+浏览器打开终端打印的地址（默认 `http://127.0.0.1:8787/`）。Demo 使用临时目录与合成数据展示 **4 条**不同平面/风险/状态的故障（含 1 条待审批 **`AWAITING_APPROVAL`** 主机修复方案 `inc-demo-approval`）、事件时间线、`IncidentCard`、审批票据倒计时、Outbox 投递记录与模拟 `R0` 探针，**不会访问任何真实机器或外部网络**。Demo 仅允许绑定回环地址（可用 `--listen 127.0.0.1:8788` 换端口），按 `Ctrl+C` 退出时自动清理临时数据。
 
-部署时，`aegisfleet serve` 在同一个 HTTP 监听地址的 `/` 提供控制台，并在启动日志中输出访问地址。可查看故障与证据、主机和集群、派单交付及运行护栏。配置 `webhook_token` 后，在 **Operator Token** 面板填入该 Token，即可进行 Ack、Takeover、Dismiss 或运行只读 R0 探针。未配置 Token 时，这些操作只接受回环连接。部署与 API 说明见 [主 Hub 部署指南](deploy/DEPLOY_HUB.md#内置-web-控制台)。
+控制台内置 4 个视图，支持浅色/深色主题与键盘快捷键（`/` 搜索过滤、`r` 立即刷新、`Esc` 清空/关闭抽屉）：
 
-### CLI 用法
+- **Incidents**：主从分栏故障列表，按平面/风险/状态筛选，查看 `IncidentCard`（Top-2 竞争假说、证据哈希、Dry-Run 与 Post-Check 计划）和 10 态 FSM 时间线，支持 **Approve plan / Reject plan（`AWAITING_APPROVAL` 绑定票据与摘要一键审批/驳回）**、**Ack（已知悉）**、**Takeover（人工接管 → `ESCALATED`）**、**Dismiss（执行只读恢复探针后关闭 → `VERIFYING` → `RESOLVED`，未恢复返回 HTTP 409 并升级）**。
+- **Fleet & Probes**：展示已配置的主机与 K8s 集群清单，支持手动触发一次全量只读 `R0` 探测（不写入 Incident 库）。
+- **Outbox & Dispatch**：查看飞书 / Plannotator 派单投递状态及 `ambiguous_sent` 隔离记录，点击条目可直达对应故障。
+- **Guardrails & Runtime**：查看运行态有效自治上限、鉴权状态、Advisor 开关、已启用派单渠道与 Watchdog 心跳配置，并支持 **Emergency Kill-Switch（全局冻结/解冻）** 与 **Runbooks & L3 Locks（查看已加载 Runbook 与解除 L3 锁）**。
+
+### 3. 配置真实纳管目标（`config.yaml` 与密钥）
+
+从模板复制一份本地配置（真实配置与密钥不要提交到 Git 仓库）：
 
 ```bash
-aegisfleet version
-aegisfleet serve --config /etc/aegisfleet/config.yaml
-aegisfleet demo [--listen 127.0.0.1:8787]
-aegisfleet probe --config /etc/aegisfleet/config.yaml [--json]
-aegisfleet incident list --config /etc/aegisfleet/config.yaml [--open-only] [--json]
-aegisfleet incident show|ack|dismiss|takeover --config /etc/aegisfleet/config.yaml --id <incident-id> [--json]
-aegisfleet backup --config /etc/aegisfleet/config.yaml --out /var/backups/aegisfleet.db
+cp deploy/config.example.yaml ./config.local.yaml
 ```
 
-- **HTTP 接口**：`/healthz`、`/readyz`、`/webhooks/beszel`、`/webhooks/kuma`、`/webhooks/alert`（支持 Bearer / `X-Aegis-Token` 常量时间鉴权），控制台 API 位于 `/api/v1/`。
-- **生产部署包**：主 Hub 部署指南见 [deploy/DEPLOY_HUB.md](deploy/DEPLOY_HUB.md)，配套 [deploy/config.example.yaml](deploy/config.example.yaml)、[deploy/docker-compose.hub.yml](deploy/docker-compose.hub.yml)、[deploy/aegisfleet.service](deploy/aegisfleet.service) 与同网互盯脚本 [deploy/watchdog-peer.sh](deploy/watchdog-peer.sh)。
-- **代码结构**：`cmd/aegisfleet/`（CLI）、`internal/webui/`（嵌入式前端）、`internal/{domain,fsm,ingest,correlate,policy,adapter/host,adapter/k8s,diagnose,dispatch,verify,watchdog,app}/`、`policies/baseline.cedar`。
+核心配置项（与 [internal/domain/config.go](internal/domain/config.go) 一致）：
+
+| 配置项 | 说明 | 默认值 / 建议 |
+| --- | --- | --- |
+| `hub_id` | 当前控制面 Hub 标识 | `hub-primary` |
+| `listen_addr` | HTTP 控制台、Webhook 与健康检查监听地址 | 默认 `127.0.0.1:8787`；生产请绑定 `<hub-tailscale-ip>:8787`，禁止 `0.0.0.0` |
+| `db_path` | SQLite WAL 状态机与审计账本路径 | `./aegisfleet.db`（启动后自动持有 `<db_path>.lock` 排他锁） |
+| `policy_path` | Cedar 策略文件路径（缺失或语法错误则拒绝启动） | `./policies/baseline.cedar` |
+| `autonomy_ceiling` | 自治上限配置 | 默认 `L1`；关闭 `remediation.enabled` 时高于 `L1` 的值自动钳制为 `L1` |
+| `console_base_url` | 派单卡片深链基地址（仅允许 `http/https` origin/path，禁止凭据、查询串 `?` 与片段 `#`） | 可选，如 `http://<hub-tailscale-ip>:8787` |
+| `remediation` | Phase 1 主机侧受控修复开关、Runbook 目录与目标+固定版本白名单（见下节） | 默认 `enabled: false`（严格只读 `L1`） |
+| `poll_interval_sec` | 后台定时只读巡检与 Outbox 冲刷间隔（秒，需 `>= 5`） | `60` |
+| `webhook_token` | `/webhooks/*` 与远程控制台写操作的鉴权令牌 | 强烈建议配置高熵随机字符串 |
+| `hosts[]` | 纳管主机列表：`name`、`ssh_host`、`role`、`os`（`linux` / `darwin` / `windows-wsl2`）、`has_gpu`、`systemd_units`、`docker_names`、`tunnel_ports`、`launchd_labels`、`disk_warn_percent` | 按实际节点填写；原生 Windows 请经 WSL2 内 `sshd` 配置为 `os: windows-wsl2` |
+| `clusters[]` | 只读 K8s 集群列表：`name`、`kubeconfig`、`context`、`namespaces` | 建议使用仅含只读权限的专用 kubeconfig |
+| `advisor` | 可选只读 LLM Advisor（见下方说明） | 默认 `enabled: false`（零 Token 确定性规则预检） |
+| `dispatch` | 派单渠道：飞书（推荐用 `feishu_webhook_env` 指定环境变量名，默认 `AEGISFLEET_FEISHU_WEBHOOK_URL`）与 Plannotator Inbox（`plannotator_dir`，可选附加 `plannotator_endpoint`） | 按需配置一个或多个渠道 |
+| `watchdog` | 故障域外 Dead Man's Snitch 心跳：`snitch_url`、`interval_sec` | 留空则关闭；配置后仅在 SQLite/Cedar 就绪且最近巡检未超时才报活 |
+
+#### 开启 Phase 1 主机侧受控自动修复（可选，默认关闭）
+
+出厂默认 `remediation.enabled: false`，不执行任何写入。若要在明确允许的主机与固定 Runbook 版本上开启 `L2`（方案级一键审批）或 `L3`（仅限可回滚 `R1`）：
+
+```yaml
+autonomy_ceiling: L2 # 仅当逐条开启 L3 白名单时设为 L3
+console_base_url: "http://<hub-tailscale-ip>:8787"
+remediation:
+  enabled: true
+  runbooks_dir: "./runbooks"
+  allowlists:
+    - target_ref: "linux-node-a"
+      runbook_id: "stateless-systemd-restart"
+      runbook_version: "1.0.0"
+      max_autonomy: L2 # L1 | L2 | L3（L3 仅限可回滚 R1）
+```
+
+内置 5 个主机侧 YAML Runbook（位于 [runbooks/](runbooks/)，均采用固定无拼接 SSH 模板与目标侧 Fencing 锁；K8s 始终只读）：
+
+| Runbook | 风险 / 上限 | 关键约束与回滚 |
+| --- | --- | --- |
+| `stateless-systemd-restart.yaml` | `R1` / 最高 `L3` | 硬拒绝 `ssh`/`sshd`/`tailscaled`/`docker`/`kubelet`/`containerd`/`aegisfleet`（含 `.socket` 与 `@` 模板实例）；回滚 `StopAllowlistedUnit` |
+| `stateless-docker-restart.yaml` | `R1` / 最高 `L3` | 强制校验 `aegisfleet.io/heal=stateless` 标签并绑定容器 ID；回滚 `StopAllowlistedContainer` |
+| `linux-disk-safe-reclaim.yaml` | `R1` / **封顶 `L2`** | 无回滚算子（`rollback.kind: None`），防符号链接/硬链接与 `0700` 同盘 Staging 原子回收，单次上限 `5 GiB` |
+| `registered-tunnel-reconcile.yaml` | `R1` / 最高 `L3` | 仅操作已注册隧道单元与端口；回滚 `RestoreUnitState` |
+| `wsl-gpu-inference-recover.yaml` | `R2` / **封顶 `L2`** | 仅限 `vllm`/`comfyui`，缺失或命中硬件 Xid 一律拒绝，永久禁止 `wsl --shutdown`；回滚 `StopAllowlistedProcess` |
+
+> **安全机制说明**：`L2` 审批票据强绑定 `proposal_id`、`runbook_id@version`、`runbook_digest` 与 `dry_run_digest`（默认 900s 催办不撤票、1800s 过期自动转 `ESCALATED` 永不默认批准）。失租时立即将步骤标为 `ambiguous` 并转 `ESCALATED`，禁止无锁回滚或误入 `ROLLED_BACK`；紧急冻结（Kill-Switch）立即阻断新正向写入，同时放行持有有效租约的在途绑定回滚。
+
+#### 开启可选的只读 AI Advisor（Stage 1 `SRE_AGENT_LOOP`）
+
+默认 `advisor.enabled: false`，仅运行零 Token 确定性规则预检（覆盖 K8s NodeNotReady / Pod CrashLoop & OOM、WSL2/GPU、Linux 磁盘/inode、SSH 隧道、systemd、Docker、Tailscale DERP）。当需要让大模型对未命中规则的复杂故障做有预算的只读根因推理时，可接入任意 OpenAI 兼容 Chat Completions 接口：
+
+```yaml
+advisor:
+  enabled: true
+  endpoint: "https://api.example.com/v1" # 自动补全 /chat/completions
+  model: "your-model-name"
+  api_key_env: "AEGIS_ADVISOR_API_KEY"
+  timeout_sec: 30
+```
+
+在启动前导出对应环境变量（如 `export AEGIS_ADVISOR_API_KEY=...`）。Advisor 上下文仅接收白名单校验过的结构化 `authenticated_probe` 事实与快照哈希指针，绝不输入原始日志，且受硬预算（最多 10 步 / 10 分钟 / 80,000 输入 Token / 4,000 输出 Token）与闭集动作校验约束。
+
+### 4. 启动前自检、运行服务与日常操作
+
+#### 第一步：先做一次性只读体检（不写数据库、不发告警）
+
+```bash
+./bin/aegisfleet probe --config ./config.local.yaml
+# 需要机器可读输出时加 --json：
+./bin/aegisfleet probe --config ./config.local.yaml --json
+```
+
+#### 第二步：注入密钥并启动控制面
+
+```bash
+export AEGIS_FEISHU_WEBHOOK="https://open.feishu.cn/open-apis/bot/v2/hook/<your-token>"
+./bin/aegisfleet serve --config ./config.local.yaml
+```
+
+启动后访问 `http://<listen_addr>/` 打开 Web 控制台，检查 `/healthz` 与 `/readyz`：
+
+```bash
+curl -fsS http://127.0.0.1:8787/healthz
+curl -fsS http://127.0.0.1:8787/readyz
+```
+
+> **控制台写操作鉴权说明**：配置 `webhook_token` 后，在控制台右上角 **Operator Token** 抽屉中填入相同 Token（仅存于当前标签页 `sessionStorage`），即可执行 Ack、Takeover、Dismiss 与手动 R0 探针。未配置 `webhook_token` 时，控制台写接口仅接受回环地址连接。
+
+#### 第三步：接入告警 Webhook（可选，支持本地联调）
+
+`serve` 同时监听以下入站告警接口（配置 `webhook_token` 时需携带 `Authorization: Bearer <token>` 或 `X-Aegis-Token: <token>`）：
+
+- `POST /webhooks/beszel`：Beszel 原生 Generic Webhook JSON
+- `POST /webhooks/kuma`：Uptime Kuma 1.x 原生 JSON Webhook
+- `POST /webhooks/alert`：通用或 Alertmanager 兼容 JSON 告警
+
+本地验证一条合成告警进入状态机与控制台：
+
+```bash
+curl -fsS -X POST http://127.0.0.1:8787/webhooks/alert \
+  -H "Authorization: Bearer <your-webhook-token>" \
+  -H "Content-Type: application/json" \
+  -d '{"plane":"host","target_ref":"linux-node-a","symptom_class":"disk","severity":"page","status":"firing"}'
+```
+
+#### 第四步：故障查看、人工处置与在线热备（CLI）
+
+即使 `aegisfleet serve` 正在运行并持有数据库排他锁，同机上的 `incident` 与 `backup` 子命令也会自动经由本地 Unix Control Socket 在线执行，**无需停服**：
+
+```bash
+# 查看版本
+./bin/aegisfleet version
+
+# 列出全部或仅未结案的故障
+./bin/aegisfleet incident list --config ./config.local.yaml --open-only [--json]
+
+# 查看完整 IncidentCard（支持 --id <id> 或直接传位置参数 <id>）
+./bin/aegisfleet incident show --config ./config.local.yaml --id <incident-id> [--json]
+
+# 人工确认 / 接管 / 验真后关闭
+./bin/aegisfleet incident ack --config ./config.local.yaml --id <incident-id>
+./bin/aegisfleet incident takeover --config ./config.local.yaml --id <incident-id>
+./bin/aegisfleet incident dismiss --config ./config.local.yaml --id <incident-id>
+
+# L2 审批票据通过或驳回（可带 --ticket <tid> 与驳回 --reason <text>）
+./bin/aegisfleet incident approve --config ./config.local.yaml --id <incident-id> [--ticket <tid>] [--json]
+./bin/aegisfleet incident reject --config ./config.local.yaml --id <incident-id> [--ticket <tid>] [--reason <text>] [--json]
+
+# 全局 / 平面 / 目标紧急冻结（离线 status 只读直查 SQLite，不触发恢复或发信）
+./bin/aegisfleet kill-switch status --config ./config.local.yaml [--json]
+./bin/aegisfleet kill-switch set --config ./config.local.yaml [--scope fleet|plane|target] [--target <ref>] [--json]
+./bin/aegisfleet kill-switch clear --config ./config.local.yaml [--scope fleet|plane|target] [--target <ref>] [--json]
+
+# Runbook 列表与解除 L3 锁定（离线 list 只读直查，无副作用）
+./bin/aegisfleet runbook list --config ./config.local.yaml [--json]
+./bin/aegisfleet runbook unlock --config ./config.local.yaml --id <runbook-id> [--json]
+
+# 在线热备 SQLite 数据库（禁止对运行中的 *.db/*.db-wal 直接 cp）
+./bin/aegisfleet backup --config ./config.local.yaml --out ./aegisfleet-backup.db
+```
+
+### 5. 生产主 Hub 部署与代码结构
+
+- **主 Hub 部署指南**：详见 [deploy/DEPLOY_HUB.md](deploy/DEPLOY_HUB.md)（含交叉编译、Beszel Hub + Uptime Kuma Docker Compose、systemd 安全加固、原生 Webhook 接入、Healthchecks.io Snitch、同网互盯脚本与定时在线备份）。
+- **配套部署文件**：[deploy/config.example.yaml](deploy/config.example.yaml)、[deploy/docker-compose.hub.yml](deploy/docker-compose.hub.yml)、[deploy/aegisfleet.service](deploy/aegisfleet.service)、[deploy/watchdog-peer.sh](deploy/watchdog-peer.sh)。
+- **代码结构**：`cmd/aegisfleet/`（CLI 与 `demo` 预览）、`internal/webui/`（`go:embed` 零依赖前端）、`internal/{domain,fsm,ingest,correlate,policy,runbook,execute,adapter/host,adapter/k8s,diagnose,dispatch,verify,watchdog,app}/`、[runbooks/](runbooks/)、[policies/baseline.cedar](policies/baseline.cedar)。
 
 ## 文档自动化校验
 

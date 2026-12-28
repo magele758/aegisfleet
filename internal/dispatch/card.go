@@ -59,6 +59,7 @@ func BuildIncidentCard(inc domain.Incident, prop *domain.Proposal, trigger strin
 		card.AbstainReason = oneLine(prop.AbstainReason, maxSummaryRunes)
 		card.DryRunSummary = oneLine(prop.DryRunSummary, maxSummaryRunes)
 		card.PostCheckPlan = oneLine(prop.PostCheckPlan, maxSummaryRunes)
+		card.RunbookID = oneLine(prop.RunbookID, 128)
 	}
 	if card.Hypotheses == nil {
 		card.Hypotheses = []domain.Hypothesis{}

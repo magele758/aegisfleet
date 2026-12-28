@@ -1,12 +1,15 @@
 package host
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os/exec"
 	"slices"
 	"strconv"
 	"strings"
+
+	"github.com/magele758/aegisfleet/internal/domain"
 )
 
 func (s *probeSession) disk() error {
@@ -49,6 +52,8 @@ func rootUsagePercent(output string) (int, error) {
 	return 0, errors.New("root filesystem usage row missing")
 }
 
+const systemdUnitStartedMessageID = "7d4958e842da4a758f6c1cdc7b36dcc5"
+
 func (s *probeSession) systemd(units []string) error {
 	var errs []error
 	for _, unit := range units {
@@ -65,6 +70,11 @@ func (s *probeSession) systemd(units []string) error {
 		if !s.resourceFact("systemd", unit, "evidence.systemd.unitState", state, false) {
 			errs = append(errs, fmt.Errorf("systemctl show %q: unrecognized ActiveState", unit))
 		}
+		canonUnit := unit
+		if !strings.Contains(canonUnit, ".") {
+			canonUnit += ".service"
+		}
+		s.systemdRestartsIn600s(unit, canonUnit)
 	}
 
 	output, err := s.remote("systemctl", "list-units", "--state=failed", "--no-legend", "--no-pager", "--plain")
@@ -77,6 +87,65 @@ func (s *probeSession) systemd(units []string) error {
 	}
 	s.fact("evidence.systemd.failedCount", count, false)
 	return errors.Join(errs...)
+}
+
+// systemdRestartsIn600s queries the system journal using the canonical unit Id
+// for unit start events in the last 600 seconds. Failures or empty output mark
+// the fact unavailable rather than fabricating an authoritative zero count.
+func (s *probeSession) systemdRestartsIn600s(unit, canonUnit string) {
+	const field = "evidence.systemd.restartsIn600s"
+	count, err := s.readSystemdRestartsIn600s(canonUnit)
+	if err != nil {
+		s.resourceFact("systemd", unit, field, nil, true)
+		return
+	}
+	s.resourceFact("systemd", unit, field, count, false)
+}
+
+func (s *probeSession) readSystemdRestartsIn600s(unit string) (int, error) {
+	if s.sshTransportErr != nil {
+		return 0, s.sshTransportErr
+	}
+	canon := strings.TrimSpace(unit)
+	if canon != "" && !strings.Contains(canon, ".") {
+		canon += ".service"
+	}
+	unitMatch := "UNIT=" + canon
+	if !shellWord.MatchString(unitMatch) {
+		unitMatch = "'" + strings.ReplaceAll(unitMatch, "'", `'"'"'`) + "'"
+	}
+	command := "LC_ALL=C journalctl --system --no-pager --quiet --since=-600s --output=json --output-fields=MESSAGE_ID _PID=1 " +
+		unitMatch + " MESSAGE_ID=" + systemdUnitStartedMessageID
+	output, err := s.localQuiet("ssh", s.sshArgs(command)...)
+	if err != nil {
+		return 0, err
+	}
+	return parseSystemdRestartCount(output)
+}
+
+func parseSystemdRestartCount(output []byte) (int, error) {
+	count := 0
+	for line := range strings.Lines(string(output)) {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		var entry map[string]any
+		if err := json.Unmarshal([]byte(line), &entry); err != nil {
+			return 0, errors.New("journalctl: invalid JSON entry")
+		}
+		msgID, ok := entry["MESSAGE_ID"].(string)
+		if !ok || msgID != systemdUnitStartedMessageID {
+			return 0, errors.New("journalctl: unexpected MESSAGE_ID")
+		}
+		count++
+	}
+	if count == 0 {
+		// An empty journal result cannot distinguish zero restarts from retention,
+		// permissions, or an unmatched unit filter; fail closed as unavailable.
+		return 0, errors.New("journalctl: no start entries observed; count unavailable")
+	}
+	return count, nil
 }
 
 func assignment(output, key string) (string, bool) {
@@ -125,14 +194,74 @@ func (s *probeSession) docker(containers []string) error {
 			states[name] = containerState
 		}
 	}
+	var present []string
 	for _, container := range containers {
 		state, ok := states[container]
-		if !ok {
+		if ok {
+			present = append(present, container)
+		} else {
 			state = "missing"
 		}
 		s.resourceFact("docker", container, "evidence.docker.state", state, false)
 	}
+	if len(present) != 0 {
+		s.healLabels(present)
+	}
 	return nil
+}
+
+// healLabels reports the heal label of each container. A container without the
+// label gets no fact. If the labels cannot be read, the facts are unavailable, but
+// the container states already collected stay valid, so the probe does not fail.
+func (s *probeSession) healLabels(containers []string) {
+	const (
+		field    = "evidence.docker.statelessLabel"
+		maxValue = 128
+	)
+	labels, err := s.readHealLabels()
+	for _, container := range containers {
+		if err != nil {
+			s.resourceFact("docker", container, field, nil, true)
+			continue
+		}
+		value := labels[container]
+		if value == "" || len(value) > maxValue {
+			continue
+		}
+		value = healLabel + "=" + value
+		s.resourceFact("docker", container, field, value, false)
+		if value == statelessLabel {
+			// Other values are free text and stay untrusted.
+			s.result.Facts[len(s.result.Facts)-1].SourceTrust = domain.TrustAuthenticatedProbe
+		}
+	}
+}
+
+func (s *probeSession) readHealLabels() (map[string]string, error) {
+	// JSON keeps a label with newlines from forging the row of another container.
+	// The output covers unregistered containers too, so it stays out of the snapshot.
+	const command = `LC_ALL=C docker ps -a --filter label=` + healLabel +
+		` --format '{{.Names}}|{{json (.Label "` + healLabel + `")}}'`
+	output, err := s.localQuiet("ssh", s.sshArgs(command)...)
+	if err != nil {
+		return nil, err
+	}
+	labels := make(map[string]string)
+	for line := range strings.Lines(string(output)) {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		names, encoded, ok := strings.Cut(line, "|")
+		var value string
+		if !ok || names == "" || json.Unmarshal([]byte(encoded), &value) != nil {
+			return nil, errors.New("docker ps: invalid container label row")
+		}
+		for name := range strings.SplitSeq(names, ",") {
+			labels[name] = value
+		}
+	}
+	return labels, nil
 }
 
 func dockerState(state string) bool {

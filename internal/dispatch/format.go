@@ -48,6 +48,16 @@ func FormatCardMarkdown(card domain.IncidentCard) string {
 	fmt.Fprintf(&b, "- autonomy: `%s`\n", card.Autonomy)
 	fmt.Fprintf(&b, "- risk: `%s`\n", card.Risk)
 	fmt.Fprintf(&b, "- dispatch_target: `%s`\n", card.DispatchTarget)
+	if card.RunbookID != "" {
+		fmt.Fprintf(&b, "- runbook: `%s@%s`\n", card.RunbookID, card.RunbookVersion)
+	}
+	if card.Approval != nil {
+		fmt.Fprintf(&b, "- approval_ticket: `%s` (expires `%s`, digest `%s`)\n",
+			card.Approval.TicketID, formatTime(card.Approval.ExpiresAt), card.Approval.DryRunDigest)
+	}
+	if card.ConsoleURL != "" {
+		fmt.Fprintf(&b, "- console: %s\n", card.ConsoleURL)
+	}
 	fmt.Fprintf(&b, "- abstain_reason: %s\n", inlineOrDash(card.AbstainReason))
 	fmt.Fprintf(&b, "- dry_run: %s\n", inlineOrDash(card.DryRunSummary))
 	fmt.Fprintf(&b, "- post_check: %s\n", inlineOrDash(card.PostCheckPlan))
@@ -83,6 +93,15 @@ func FormatCardCLI(card domain.IncidentCard) string {
 	fmt.Fprintf(&b, "Autonomy: %s\n", card.Autonomy)
 	fmt.Fprintf(&b, "Risk:     %s\n", card.Risk)
 	fmt.Fprintf(&b, "Dispatch: %s\n", card.DispatchTarget)
+	if card.RunbookID != "" {
+		fmt.Fprintf(&b, "Runbook:  %s@%s\n", card.RunbookID, card.RunbookVersion)
+	}
+	if card.Approval != nil {
+		fmt.Fprintf(&b, "Ticket:   %s (expires %s)\n", card.Approval.TicketID, formatTime(card.Approval.ExpiresAt))
+	}
+	if card.ConsoleURL != "" {
+		fmt.Fprintf(&b, "Console:  %s\n", card.ConsoleURL)
+	}
 	fmt.Fprintf(&b, "Abstain:  %s\n", inlineOrDash(card.AbstainReason))
 	fmt.Fprintf(&b, "Dry-run:  %s\n", inlineOrDash(card.DryRunSummary))
 	fmt.Fprintf(&b, "Post-check: %s\n", inlineOrDash(card.PostCheckPlan))

@@ -194,6 +194,15 @@ func feishuOverview(card domain.IncidentCard) string {
 	fmt.Fprintf(&b, "**触发** %s\n", inlineOrDash(card.Trigger))
 	fmt.Fprintf(&b, "**摘要** %s\n", inlineOrDash(card.Summary))
 	fmt.Fprintf(&b, "**建议** %s / %s / %s", card.Autonomy, card.Risk, card.DispatchTarget)
+	if card.RunbookID != "" {
+		fmt.Fprintf(&b, "\n**Runbook** %s@%s", card.RunbookID, card.RunbookVersion)
+	}
+	if card.Approval != nil {
+		fmt.Fprintf(&b, "\n**审批票据** %s（过期 %s）", card.Approval.TicketID, formatTime(card.Approval.ExpiresAt))
+	}
+	if card.ConsoleURL != "" {
+		fmt.Fprintf(&b, "\n**控制台** %s", card.ConsoleURL)
+	}
 	if card.AbstainReason != "" {
 		fmt.Fprintf(&b, "\n**弃权** %s", card.AbstainReason)
 	}

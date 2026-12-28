@@ -1,0 +1,31 @@
+apiVersion: aegisfleet.io/v1
+kind: RunbookPolicy
+metadata:
+  name: registered-tunnel-reconcile
+  version: "1.0.0"
+  plane: host
+spec:
+  autonomyCeiling: L3
+  risk: R1
+  dispatchTarget: RUNBOOK_AUTO
+  when:
+    all:
+      - { field: evidence.tailscale.selfOnline, op: eq, value: true, source_trust: authenticated_probe }
+      - { field: evidence.tunnel.portOpen, op: eq, value: false, source_trust: authenticated_probe }
+      - { field: target.role, op: not-in, value: [control-plane-hub], source_trust: authenticated_probe }
+  gates:
+    leaseDurationSeconds: 90
+    renewEverySeconds: 30
+    minSilenceSeconds: 600
+    verifyStableWindowSeconds: 180
+    approvalTimeoutSeconds: 1800
+  actions:
+    - kind: ReconcileAllowlistedTunnel
+      allowNames: [aegis-sample.service]
+  postCheck:
+    all:
+      - { field: evidence.tunnel.portOpen, op: eq, value: true, source_trust: authenticated_probe }
+      - { field: evidence.tailscale.selfOnline, op: eq, value: true, source_trust: authenticated_probe }
+    windowSeconds: 180
+  rollback:
+    kind: RestoreUnitState

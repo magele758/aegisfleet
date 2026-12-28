@@ -485,7 +485,7 @@ func TestFeishuDispatcherLogsRedactWebhookPathAndToken(t *testing.T) {
 	t.Run("rejection echoes webhook url and bare token", func(t *testing.T) {
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Type", "application/json")
-			_, _ = io.WriteString(w, `{"code":19024,"msg":"echo https://open.feishu.cn/open-apis/bot/v2/hook/secret-token-xyz and bare secret-token-xyz"}`)
+			_, _ = io.WriteString(w, `{"code":19024,"msg":"echo https://feishu.invalid/open-apis/bot/v2/hook/secret-token-xyz and bare secret-token-xyz"}`)
 		}))
 		defer srv.Close()
 
@@ -511,7 +511,7 @@ func TestFeishuDispatcherLogsRedactWebhookPathAndToken(t *testing.T) {
 		if strings.Contains(err.Error(), secretToken) || strings.Contains(err.Error(), webhookPath) {
 			t.Fatalf("webhook secret leaked in rejection error: %v", err)
 		}
-		if !strings.Contains(rendered, "echo https://open.feishu.cn/*** and bare ***") {
+		if !strings.Contains(rendered, "echo https://feishu.invalid/*** and bare ***") {
 			t.Fatalf("expected sanitized echo in rejection log, got: %q", rendered)
 		}
 	})
@@ -626,7 +626,7 @@ func TestFeishuDispatcherLogsRedactWebhookPathAndToken(t *testing.T) {
 	})
 
 	t.Run("sanitizeNetErr respects minimum token segment length", func(t *testing.T) {
-		shortURL := "https://open.feishu.cn/hook/tok1234"
+		shortURL := "https://feishu.invalid/hook/tok1234"
 		gotShort := sanitizeNetErr(errors.New("bare tok1234 and /hook/tok1234"), shortURL)
 		if !strings.Contains(gotShort, "bare tok1234") {
 			t.Fatalf("short segment (<8) should not be redacted bare: %q", gotShort)
@@ -635,7 +635,7 @@ func TestFeishuDispatcherLogsRedactWebhookPathAndToken(t *testing.T) {
 			t.Fatalf("full path should still be redacted: %q", gotShort)
 		}
 
-		exactURL := "https://open.feishu.cn/hook/tok12345"
+		exactURL := "https://feishu.invalid/hook/tok12345"
 		gotExact := sanitizeNetErr(errors.New("bare tok12345"), exactURL)
 		if strings.Contains(gotExact, "tok12345") || gotExact != "bare ***" {
 			t.Fatalf("8-char segment must be redacted bare, got: %q", gotExact)
@@ -874,11 +874,11 @@ func TestFeishuDispatcherReadsWebhookFromEnv(t *testing.T) {
 }
 
 func TestRedactWebhook(t *testing.T) {
-	got := redactWebhook("https://open.feishu.cn/open-apis/bot/v2/hook/secret-token")
+	got := redactWebhook("https://feishu.invalid/open-apis/bot/v2/hook/secret-token")
 	if strings.Contains(got, "secret-token") || strings.Contains(got, "/open-apis/") {
 		t.Fatalf("not redacted: %s", got)
 	}
-	if !strings.Contains(got, "open.feishu.cn") {
+	if !strings.Contains(got, "feishu.invalid") {
 		t.Fatalf("host dropped: %s", got)
 	}
 	if redactWebhook("://not a url") != "[redacted-webhook]" && !strings.Contains(redactWebhook("not a url"), "redacted") {

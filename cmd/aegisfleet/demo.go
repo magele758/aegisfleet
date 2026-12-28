@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -16,12 +18,70 @@ import (
 	"github.com/magele758/aegisfleet/internal/diagnose"
 	"github.com/magele758/aegisfleet/internal/dispatch"
 	"github.com/magele758/aegisfleet/internal/domain"
+	"github.com/magele758/aegisfleet/internal/execute"
 )
 
 const (
-	demoServiceHost = "linux-node-a"
-	demoStorageHost = "linux-node-b"
-	demoCluster     = "cluster-readonly"
+	demoServiceHost        = "linux-node-a"
+	demoStorageHost        = "linux-node-b"
+	demoCluster            = "cluster-readonly"
+	demoApprovalID         = "inc-demo-approval"
+	demoApprovalTicket     = "tkt-demo-approval"
+	demoRunbookID          = "stateless-systemd-restart"
+	demoRunbookVersion     = "1.0.0"
+	demoSampleUnit         = "aegis-sample.service"
+	demoApprovalTTL        = 30 * time.Minute
+	demoSystemdRunbookYAML = `apiVersion: aegisfleet.io/v1
+kind: RunbookPolicy
+metadata:
+  name: stateless-systemd-restart
+  version: "1.0.0"
+  plane: host
+spec:
+  autonomyCeiling: L3
+  risk: R1
+  dispatchTarget: RUNBOOK_AUTO
+  when:
+    all:
+      - { field: evidence.unit.kind, op: eq, value: systemd, source_trust: authenticated_probe }
+      - { field: evidence.unit.activeState, op: in, value: [failed, inactive], source_trust: authenticated_probe }
+      - { field: evidence.unit.restartsIn600s, op: lt, value: 3, source_trust: authenticated_probe }
+      - field: evidence.unit.name
+        op: not-in
+        value: &coreDenied
+          - sshd
+          - sshd.service
+          - tailscaled
+          - tailscaled.service
+          - docker
+          - docker.service
+          - kubelet
+          - kubelet.service
+          - containerd
+          - containerd.service
+          - aegisfleet-controller
+          - aegisfleet-controller.service
+          - aegisfleet
+          - aegisfleet.service
+        source_trust: authenticated_probe
+      - { field: target.role, op: not-in, value: [control-plane-hub], source_trust: authenticated_probe }
+  gates:
+    leaseDurationSeconds: 90
+    renewEverySeconds: 30
+    minSilenceSeconds: 600
+    verifyStableWindowSeconds: 180
+    approvalTimeoutSeconds: 1800
+  actions:
+    - kind: RestartAllowlistedUnit
+      allowNames: [aegis-sample.service]
+      denyNames: *coreDenied
+  postCheck:
+    all:
+      - { field: evidence.unit.activeState, op: eq, value: active, source_trust: authenticated_probe }
+    windowSeconds: 180
+  rollback:
+    kind: StopAllowlistedUnit
+`
 )
 
 func demo(ctx context.Context, listen string, stdout io.Writer) (err error) {
@@ -46,27 +106,46 @@ func demo(ctx context.Context, listen string, stdout io.Writer) (err error) {
 		return err
 	}
 	defer func() { err = errors.Join(err, os.RemoveAll(dir)) }()
+	runbooksDir := filepath.Join(dir, "runbooks")
+	if err := os.Mkdir(runbooksDir, 0o700); err != nil {
+		return err
+	}
+	if err := os.WriteFile(filepath.Join(runbooksDir, demoRunbookID+".yaml"), []byte(demoSystemdRunbookYAML), 0o600); err != nil {
+		return err
+	}
 	cfg := domain.AegisConfig{
 		HubID: "hub-demo", DBPath: filepath.Join(dir, "demo.db"), PolicyPath: filepath.Join(dir, "demo.cedar"),
 		Hosts: []domain.HostTargetCfg{
-			{Name: demoServiceHost, SSHHost: demoServiceHost + ".invalid", Role: "tailscale-linux-nodes", SystemdUnits: []string{"example-app.service"}},
+			{Name: demoServiceHost, SSHHost: demoServiceHost + ".invalid", Role: "tailscale-linux-nodes", SystemdUnits: []string{demoSampleUnit}},
 			{Name: demoStorageHost, SSHHost: demoStorageHost + ".invalid", Role: "tailscale-linux-nodes", DockerNames: []string{"example-worker"}},
 		},
 		Clusters: []domain.K8sTargetCfg{{Name: demoCluster, Context: "readonly-ctx", Namespaces: []string{"default"}}},
+		Remediation: domain.RemediationCfg{
+			Enabled:     true,
+			RunbooksDir: runbooksDir,
+			Allowlists: []domain.TargetRunbookAllowlist{{
+				TargetRef: demoServiceHost, RunbookID: demoRunbookID, RunbookVersion: demoRunbookVersion, MaxAutonomy: domain.AutonomyL2,
+			}},
+		},
 	}
 	// Embed a deny-all write policy so the preview works from any directory.
 	if err := os.WriteFile(cfg.PolicyPath, []byte("forbid(principal, action, resource);\n"), 0o600); err != nil {
 		return err
 	}
+	mutator := demoMutator{}
 	plane, err := app.New(cfg, app.WithVersion(version),
 		app.WithHostAdapter(demoAdapter(domain.PlaneHost)), app.WithK8sAdapter(demoAdapter(domain.PlaneK8s)),
+		app.WithHostMutator(mutator),
+		app.WithExecutorConfig(execute.Config{
+			VerifyWindowR1: 20 * time.Millisecond, VerifyWindowR2: 30 * time.Millisecond, VerifyPollInterval: 10 * time.Millisecond,
+		}),
 		app.WithDispatchers(demoDispatcher(dispatch.ChannelFeishu), demoDispatcher(dispatch.ChannelPlannotator)),
 	)
 	if err != nil {
 		return err
 	}
 	defer func() { err = errors.Join(err, plane.Close()) }()
-	if err := seedDemo(ctx, plane, time.Now().UTC()); err != nil {
+	if err := seedDemo(ctx, plane, mutator, time.Now().UTC()); err != nil {
 		if ctx.Err() != nil && errors.Is(err, ctx.Err()) {
 			return nil
 		}
@@ -113,7 +192,7 @@ type demoFault struct {
 	age                                              time.Duration
 }
 
-func seedDemo(ctx context.Context, plane *app.ControlPlane, now time.Time) error {
+func seedDemo(ctx context.Context, plane *app.ControlPlane, mutator demoMutator, now time.Time) error {
 	faults := []demoFault{
 		{
 			id: "inc-demo-service", target: demoServiceHost, plane: domain.PlaneHost,
@@ -142,7 +221,107 @@ func seedDemo(ctx context.Context, plane *app.ControlPlane, now time.Time) error
 			return fmt.Errorf("%s: %w", fault.id, err)
 		}
 	}
+	if err := seedDemoApproval(ctx, plane, mutator, now); err != nil {
+		return fmt.Errorf("%s: %w", demoApprovalID, err)
+	}
 	return nil
+}
+
+func seedDemoApproval(ctx context.Context, plane *app.ControlPlane, mutator demoMutator, now time.Time) error {
+	store := plane.Store()
+	opened := now.Add(-3 * time.Minute)
+	payload, err := json.Marshal(map[string]string{
+		"trigger": "Service health alert", "symptom": "systemd-failure", "workload": demoSampleUnit,
+	})
+	if err != nil {
+		return err
+	}
+	_, _, err = store.CreateOrGetActiveByDedup(ctx, domain.Incident{
+		IncidentID: demoApprovalID, DedupKey: demoApprovalID, Plane: domain.PlaneHost, PrimaryTargetRef: demoServiceHost,
+		AutonomyCeiling: domain.AutonomyL2, Risk: domain.RiskR1, UserVisible: true, OpenedAt: opened,
+	}, domain.IncidentEvent{Timestamp: opened, Actor: "ingest", EventType: "opened", PayloadJSON: string(payload)})
+	if err != nil {
+		return err
+	}
+	for _, step := range []struct {
+		state domain.IncidentState
+		actor string
+	}{{domain.StateCorrelated, "correlator"}, {domain.StateInvestigating, "diagnoser"}} {
+		if _, err := store.Transition(ctx, demoApprovalID, step.state, step.actor, "", "", nil, "", nil); err != nil {
+			return err
+		}
+	}
+	summary := "Synthetic systemd unit failed; a bound L2 restart plan is waiting for operator approval."
+	ref, _, err := store.PutSnapshot(ctx, demoApprovalID, "demo", []byte(summary))
+	if err != nil {
+		return err
+	}
+	action := domain.ActionRequest{
+		IncidentID: demoApprovalID, RunbookID: demoRunbookID, RunbookVersion: demoRunbookVersion,
+		Plane: domain.PlaneHost, TargetRef: demoServiceHost, ActionKind: domain.ActionRestartAllowlistedUnit,
+		RollbackKind: domain.RollbackStopUnit, Risk: domain.RiskR1, HubID: "hub-demo",
+		Params: map[string]string{"unit": demoSampleUnit}, Idempotent: true,
+	}
+	plan, err := mutator.DryRun(ctx, action)
+	if err != nil {
+		return err
+	}
+	proposal := domain.Proposal{
+		ProposalID: demoApprovalID + "-proposal", IncidentID: demoApprovalID, Summary: summary,
+		RecommendedAction: domain.ActionRestartAllowlistedUnit, RecommendedRisk: domain.RiskR1,
+		RecommendedLevel: domain.AutonomyL2, DispatchTarget: domain.DispatchHumanTicket,
+		DiagnoserMode: diagnose.ModeDeterministicRule, RunbookID: demoRunbookID, RollbackKind: domain.RollbackStopUnit,
+		DryRunSummary: plan.Summary, CreatedAt: now, EvidenceHashes: []string{ref},
+		Hypotheses: []domain.Hypothesis{
+			{ID: "observed", Component: demoSampleUnit, Statement: "The sample unit exited before becoming ready.", Confidence: 0.86, EvidenceIDs: []string{"demo-observation"}, ObservationQuality: "confirmed", Status: "open"},
+			{ID: "alternative", Component: demoSampleUnit, Statement: "The health probe may be using a stale unit name.", Confidence: 0.24, EvidenceIDs: []string{}, ObservationQuality: "empty_observation", Status: "open"},
+		},
+	}
+	decision := domain.PolicyDecision{
+		AllowExecute: false, DispatchTarget: domain.DispatchHumanTicket, NextState: domain.StateAwaitingApproval,
+		ReasonCodes: []domain.ReasonCode{domain.ReasonApprovalRequired},
+	}
+	rbRecord, err := store.GetRunbook(ctx, demoRunbookID)
+	if err != nil {
+		return err
+	}
+	if rbRecord.Digest == "" {
+		return fmt.Errorf("missing digest for demo runbook %s", demoRunbookID)
+	}
+	ticket, err := store.CreateApprovalTicket(ctx, domain.ApprovalTicket{
+		TicketID: demoApprovalTicket, IncidentID: demoApprovalID, ProposalID: proposal.ProposalID,
+		RunbookID: demoRunbookID, RunbookVersion: demoRunbookVersion, RunbookDigest: rbRecord.Digest, DryRunDigest: plan.Digest,
+		ActionKind: domain.ActionRestartAllowlistedUnit, TargetRef: demoServiceHost,
+		ParamsJSON: `{"unit":"aegis-sample.service"}`, CreatedAt: now, ExpiresAt: now.Add(demoApprovalTTL),
+	})
+	if err != nil {
+		return err
+	}
+	approval := ticket.Summary()
+	proposed := map[string]any{
+		"proposal": proposal, "decision": decision, "runbook_id": demoRunbookID, "runbook_version": demoRunbookVersion,
+		"runbook_digest":  rbRecord.Digest,
+		"dry_run_summary": plan.Summary, "approval": approval, "action": action, "user_visible": true,
+	}
+	if _, err := store.Transition(ctx, demoApprovalID, domain.StateProposed, "policy", "policy_evaluated",
+		domain.DispatchHumanTicket, []domain.ReasonCode{domain.ReasonApprovalRequired}, ref, proposed); err != nil {
+		return err
+	}
+	awaiting := map[string]any{
+		"proposal": proposal, "decision": decision, "runbook_id": demoRunbookID, "runbook_version": demoRunbookVersion,
+		"runbook_digest":  rbRecord.Digest,
+		"dry_run_summary": plan.Summary, "approval": approval, "action": action, "user_visible": true,
+		"channels": []string{dispatch.ChannelFeishu},
+	}
+	incident, err := store.Transition(ctx, demoApprovalID, domain.StateAwaitingApproval, "policy", "approval_requested",
+		domain.DispatchHumanTicket, []domain.ReasonCode{domain.ReasonApprovalRequired}, "", awaiting)
+	if err != nil {
+		return err
+	}
+	return seedDemoDelivery(ctx, plane, demoFault{
+		id: demoApprovalID, target: demoServiceHost, plane: domain.PlaneHost, channel: dispatch.ChannelFeishu,
+		state: domain.StateAwaitingApproval,
+	}, incident)
 }
 
 func seedDemoFault(ctx context.Context, plane *app.ControlPlane, fault demoFault, opened time.Time) error {
@@ -256,10 +435,16 @@ func (a demoAdapter) Probe(ctx context.Context, req domain.ProbeRequest) (domain
 	}
 	healthy := req.TargetRef != demoCluster || req.ProbeKind != "k8s_pod"
 	now := time.Now().UTC()
-	return domain.ProbeResult{ObservedAt: now, Facts: []domain.EvidenceFact{{
-		FactID: "demo-health", Field: "probe_healthy", Value: healthy, SourceTrust: domain.TrustAuthenticatedProbe,
-		Collector: "demo", TargetRef: req.TargetRef, ObservedAt: now,
-	}}}, nil
+	return domain.ProbeResult{ObservedAt: now, Facts: []domain.EvidenceFact{
+		{
+			FactID: "demo-health", Field: "probe_healthy", Value: healthy, SourceTrust: domain.TrustAuthenticatedProbe,
+			Collector: "demo", TargetRef: req.TargetRef, ObservedAt: now,
+		},
+		{
+			FactID: "demo-fault", Field: "fault_active", Value: !healthy, SourceTrust: domain.TrustAuthenticatedProbe,
+			Collector: "demo", TargetRef: req.TargetRef, ObservedAt: now,
+		},
+	}}, nil
 }
 
 type demoDispatcher string
@@ -268,3 +453,71 @@ func (d demoDispatcher) Channel() string { return string(d) }
 
 // Simulated deliveries are acknowledged locally and never access the network.
 func (demoDispatcher) Send(context.Context, domain.IncidentCard) error { return nil }
+
+// demoMutator simulates typed host remediation without touching the network or disk.
+type demoMutator struct{}
+
+func (demoMutator) Plane() domain.Plane { return domain.PlaneHost }
+
+func (demoMutator) DryRun(ctx context.Context, req domain.ActionRequest) (domain.DryRunResult, error) {
+	if err := ctx.Err(); err != nil {
+		return domain.DryRunResult{}, err
+	}
+	digest, err := demoActionDigest(req)
+	if err != nil {
+		return domain.DryRunResult{}, err
+	}
+	return domain.DryRunResult{
+		ActionKind: req.ActionKind, TargetRef: req.TargetRef, Digest: digest, WouldWrite: true,
+		Summary:   fmt.Sprintf("simulated %s on %s", req.ActionKind, req.TargetRef),
+		Details:   map[string]string{"unit": req.Params["unit"], "mode": "synthetic"},
+		CheckedAt: time.Now().UTC(),
+	}, nil
+}
+
+func (demoMutator) Snapshot(ctx context.Context, req domain.ActionRequest) (domain.StateSnapshot, error) {
+	if err := ctx.Err(); err != nil {
+		return domain.StateSnapshot{}, err
+	}
+	return domain.StateSnapshot{
+		TargetRef: req.TargetRef, MuPre: 1, CapturedAt: time.Now().UTC(),
+		Fields: map[string]string{"activeState": "failed", "unit": req.Params["unit"]},
+	}, nil
+}
+
+func (demoMutator) Execute(ctx context.Context, req domain.ActionRequest) (domain.StepReceipt, error) {
+	return demoReceipt(ctx, req, "simulated execute")
+}
+
+func (demoMutator) Rollback(ctx context.Context, req domain.ActionRequest) (domain.StepReceipt, error) {
+	return demoReceipt(ctx, req, "simulated rollback")
+}
+
+func (demoMutator) Reconcile(ctx context.Context, req domain.ActionRequest) (domain.StepReceipt, error) {
+	return demoReceipt(ctx, req, "simulated reconcile")
+}
+
+func demoReceipt(ctx context.Context, req domain.ActionRequest, summary string) (domain.StepReceipt, error) {
+	if err := ctx.Err(); err != nil {
+		return domain.StepReceipt{}, err
+	}
+	return domain.StepReceipt{
+		StepKey: req.StepKey, Succeeded: true, Summary: summary, CompletedAt: time.Now().UTC(),
+		Details: map[string]string{"target": req.TargetRef, "mode": "synthetic"},
+	}, nil
+}
+
+func demoActionDigest(req domain.ActionRequest) (string, error) {
+	params := req.Params
+	if params == nil {
+		params = map[string]string{}
+	}
+	payload, err := json.Marshal(map[string]any{
+		"actionKind": req.ActionKind, "targetRef": req.TargetRef, "params": params,
+	})
+	if err != nil {
+		return "", err
+	}
+	sum := sha256.Sum256(payload)
+	return "sha256:" + hex.EncodeToString(sum[:]), nil
+}
